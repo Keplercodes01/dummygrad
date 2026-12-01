@@ -2,6 +2,7 @@
 // Losses with PyTorch's definitions. Reduction defaults to the mean; Sum adds up and None keeps every
 // element. cross-entropy targets are class indices stored as floats. Included from functional.h.
 
+#include "autograd.h"
 #include "contract_ops.h"
 
 enum class Reduction { Mean, Sum, None };
@@ -205,4 +206,84 @@ inline TensorPtr ctc_loss(const TensorPtr& log_probs, const TensorPtr& targets, 
         losses.push_back(loss);
     }
     return loss_detail::reduce(stack(losses, 0), r);
+}
+
+// Mean cross entropy of logits = hidden @ weight^T against class ids: a language model's output layer and
+// loss in one, without ever holding all the logits. Rows are taken chunk_rows at a time; each chunk's logits
+// and their gradient are formed, turned into the gradients of hidden and weight, and dropped, so memory
+// holds one chunk of logits instead of [rows, vocab] logits and their gradient (1 GB in fp32 for 4096
+// tokens of a 32000-token vocabulary). Backward only scales the gradients kept from the forward pass.
+//
+// hidden [..., d]; weight [vocab, d] (a tied embedding or an untied head, as matmul_nt reads it); targets
+// with hidden's leading shape. Rows whose target is ignore_index are left out of the mean. chunk_rows 0
+// picks chunks of about 256 MB of fp32 logits. The loss has shape [1, 1], like fused_cross_entropy's.
+// First derivatives only: it cannot be differentiated twice.
+inline TensorPtr linear_cross_entropy(const TensorPtr& hidden, const TensorPtr& weight, const TensorPtr& targets,
+                                      int ignore_index = -100, int64_t chunk_rows = 0) {
+    DG_PROFILE_OP("linear_cross_entropy");
+    if (!hidden || !weight || !targets) throw std::invalid_argument("linear_cross_entropy: null tensor");
+    if (weight->ndim() != 2 || hidden->ndim() < 1 || hidden->shape.back() != weight->shape[1]) {
+        throw std::invalid_argument("linear_cross_entropy: hidden " + shape_string(hidden->shape) + " and weight " +
+                                    shape_string(weight->shape) + " must be [..., d] and [vocab, d]");
+    }
+    if (hidden->device != weight->device) throw std::invalid_argument("linear_cross_entropy: hidden and weight are on different devices");
+    const int64_t d = weight->shape[1], vocab = weight->shape[0], rows = hidden->size() / std::max<int64_t>(1, d);
+    if (targets->size() != rows) {
+        throw std::invalid_argument("linear_cross_entropy: " + std::to_string(targets->size()) + " targets for " + std::to_string(rows) + " rows");
+    }
+    if (rows == 0 || vocab == 0) throw std::invalid_argument("linear_cross_entropy: no rows or no classes");
+    const Device dev = hidden->device;
+    const bool want_h = grad_enabled() && hidden->requires_grad, want_w = grad_enabled() && weight->requires_grad;
+    if (chunk_rows <= 0) chunk_rows = std::max<int64_t>(1, (int64_t(256) << 20) / (vocab * (int64_t)sizeof(float)));
+
+    // Our own leaves: the gradients below are taken with respect to them, not the caller's tensors
+    auto h = reshape(contiguous(hidden->detach()), {rows, d});
+    auto w = weight->detach();
+    w->requires_grad = want_w;
+    TensorPtr t, count;
+    {
+        NoGradGuard no_grad;
+        t = reshape(contiguous(targets->device == dev ? targets : targets->to(dev)), {rows});
+        count = sum(ne(t, (float)ignore_index));
+    }
+
+    TensorPtr total, dw;
+    TensorList dh_parts;
+    for (int64_t r0 = 0; r0 < rows; r0 += chunk_rows) {
+        const int64_t n = std::min(chunk_rows, rows - r0);
+        auto hc = contiguous(narrow(h, 0, r0, n))->detach();
+        hc->requires_grad = want_h;
+        TensorPtr s;  // the sum of the chunk's row losses
+        {
+            GradModeGuard record(want_h || want_w);
+            auto tc = narrow(t, 0, r0, n);
+            TensorPtr valid;
+            {
+                NoGradGuard no_grad;
+                valid = sum(ne(tc, (float)ignore_index));
+            }
+            s = mul(sum(fused_cross_entropy(matmul_nt(hc, w), tc, ignore_index)), valid);
+        }
+        total = total ? add(total, s->detach()) : s->detach();
+        if (!want_h && !want_w) continue;
+        TensorList wrt;
+        if (want_h) wrt.push_back(hc);
+        if (want_w) wrt.push_back(w);
+        auto g = autograd::grad({s}, wrt);
+        if (want_h) dh_parts.push_back(g[0]);
+        if (want_w) dw = dw ? add(dw, g.back()) : g.back();
+    }
+
+    TensorPtr loss;
+    {
+        NoGradGuard no_grad;
+        loss = reshape(div(total, clamp_min(count, 1.0f)), {1, 1});
+    }
+    if (!want_h && !want_w) return loss;
+    auto dh = want_h ? reshape(dh_parts.size() == 1 ? dh_parts[0] : cat(dh_parts, 0), hidden->shape) : nullptr;
+    return make_op("linear_cross_entropy", loss, {hidden, weight}, {}, [dh, dw, count](const OpContext& c, const TensorPtr& g) -> TensorList {
+        if (c.graph()) throw std::runtime_error("linear_cross_entropy: second derivatives are not supported");
+        auto f = div(sum(g), clamp_min(count, 1.0f));
+        return {c.needs(0) ? mul(dh, f) : nullptr, c.needs(1) ? mul(dw, f) : nullptr};
+    });
 }

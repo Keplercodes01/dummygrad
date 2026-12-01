@@ -299,6 +299,7 @@ static void build_ops() {
     op("sliding_window_mask", {input({2, 4, 4})}, [](const TensorList& x, Device) { return softmax(masking::sliding_window_mask(x[0], 1)); });
     op("prefix_causal_mask", {input({2, 4, 4})}, [](const TensorList& x, Device) { return softmax(masking::prefix_causal_mask(x[0], 2)); });
     op("repeat_kv", {input({1, 2, 2, 2})}, [](const TensorList& x, Device) { return repeat_kv(x[0], 2); });
+    op("silu_mul", {input({3, 4}), input({3, 4})}, [](const TensorList& x, Device) { return silu_mul(x[0], x[1]); });
     op("scale_n_shift", {input({2, 3, 4}), input({4}), input({4})}, [](const TensorList& x, Device) { return scale_n_shift(x[0], x[1], x[2]); });
     {
         auto ln = std::make_shared<LayerNorm>(4);

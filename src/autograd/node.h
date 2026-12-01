@@ -50,6 +50,9 @@ struct Node : public std::enable_shared_from_this<Node> {
     std::vector<std::function<std::shared_ptr<Tensor>(const std::shared_ptr<Tensor>&)>> pre_hooks;
     void add_next_edge(const std::shared_ptr<Node>& fn, size_t input_slot = 0);
     virtual void release_variables(){} 
+    // Whether apply takes incoming gradients in any layout. By default the engine makes a strided one
+    // (a transpose's) contiguous first; nodes that only make views of it, or read strides, skip that copy.
+    virtual bool takes_strided_grads() const { return false; }
     // Name used in error messages (e.g. anomaly detection); defaults to the C++ type name.
     virtual std::string name() const;
 };

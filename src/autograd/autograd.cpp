@@ -237,8 +237,10 @@ void AutogradEngine::execute(const std::vector<Root>& roots, const Options& opti
         slots.clear();
         // Backward nodes index grads as dense row-major buffers, but view ops
         // (TransposeBackward) hand back strided views. Densify once here instead of in every node.
-        for (auto& g : incoming) {
-            if (g && !g->is_contiguous()) g = create_graph ? contiguous(g) : make_contiguous(g);
+        if (!curr->takes_strided_grads()) {
+            for (auto& g : incoming) {
+                if (g && !g->is_contiguous()) g = create_graph ? contiguous(g) : make_contiguous(g);
+            }
         }
         if (!curr->pre_hooks.empty() && !incoming.empty() && incoming[0]) {
             for (const auto& hook : curr->pre_hooks) {

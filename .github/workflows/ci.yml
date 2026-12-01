@@ -126,9 +126,11 @@ jobs:
     runs-on: ubuntu-latest
     container: nvidia/cuda:12.4.1-devel-ubuntu22.04
     steps:
-      # The Ubuntu archive is sometimes unreachable from runners: retry each download, and the whole step
+      # The container's default archive.ubuntu.com is often unreachable from GitHub's runners; their own Azure
+      # mirror is not. Each download and the whole step are retried too.
       - name: Install build tools
         run: |
+          sed -i 's|http://archive.ubuntu.com|http://azure.archive.ubuntu.com|g; s|http://security.ubuntu.com|http://azure.archive.ubuntu.com|g' /etc/apt/sources.list
           for attempt in 1 2 3; do
             apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake g++ git libopenblas-dev && exit 0
             echo "apt failed (attempt $attempt), retrying in 30 s"; sleep 30
