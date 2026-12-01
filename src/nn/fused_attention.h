@@ -173,7 +173,14 @@ struct FusedAttentionBackward : public Node {
         auto p = softmax(attention_detail::mask_scores(scores, mask, shape.causal, shape.past));
         auto gp = matmul(grads[0], transpose(vv, -2, -1));
         auto gs = mul_scalar(mul(p, sub(gp, sum(mul(gp, p), -1, true))), shape.scale);
-        return {matmul(gs, kv), matmul(transpose(gs, -2, -1), qv), matmul(transpose(p, -2, -1), grads[0])};
+        auto gk = matmul(transpose(gs, -2, -1), qv), gv = matmul(transpose(p, -2, -1), grads[0]);
+        // With shared key/value heads, each one's gradient is the sum over the query heads it served
+        auto fold = [&](const std::shared_ptr<Tensor>& g, const std::shared_ptr<Tensor>& like) {
+            if (group == 1) return g;
+            auto split = reshape(contiguous(g), {like->shape[0], like->shape[1], group, like->shape[2] * like->shape[3]});
+            return reshape(sum(split, 2, false), like->shape);
+        };
+        return {matmul(gs, kv), fold(gk, k), fold(gv, v)};
     }
 
     std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {

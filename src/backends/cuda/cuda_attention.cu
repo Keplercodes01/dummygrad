@@ -409,17 +409,14 @@ struct PointerSpecs {
     PointerSpec s[kMaxSpecs];
 };
 
-// For entry i of a run of count heads starting at flat head first (b * heads + h): one pointer per spec, at
-// ptrs[spec * count + i]. Entries are ordered by h % group first, so the heads that share a key/value head with
-// the same offset in their group sit next to each other: GEMMs that sum over a group take one slice per member.
-__global__ void k_head_pointers(PointerSpecs specs, int n_specs, const void** ptrs, int first, int count, int heads, int group) {
+// For head first + i of a run of count heads (flat: b * heads + h), one pointer per spec at ptrs[spec * count + i]
+__global__ void k_head_pointers(PointerSpecs specs, int n_specs, const void** ptrs, int first, int count, int heads) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    int per = count / group, member = i / per, kv = i - member * per;
-    int flat = first + kv * group + member, b = flat / heads, h = flat - b * heads;
+    int flat = first + i, b = flat / heads, h = flat - b * heads;
     for (int j = 0; j < n_specs; ++j) {
         const PointerSpec& p = specs.s[j];
-        int64_t off = p.local ? (int64_t)(flat - first) * p.batch : (int64_t)b * p.batch + (int64_t)(h / p.group) * p.head;
+        int64_t off = p.local ? (int64_t)i * p.batch : (int64_t)b * p.batch + (int64_t)(h / p.group) * p.head;
         ptrs[(int64_t)j * count + i] = p.base + off * p.elem;
     }
 }
@@ -429,14 +426,14 @@ struct HeadPointers {
     DeviceBuffer buf;
     int count = 0;
     HeadPointers(int capacity, int n_specs) : buf((size_t)capacity * n_specs * sizeof(void*)) {}
-    void fill(const PointerSpecs& specs, int n_specs, int first, int n, int heads, int group) {
+    void fill(const PointerSpecs& specs, int n_specs, int first, int n, int heads) {
         count = n;
-        k_head_pointers<<<(n + 127) / 128, 128>>>(specs, n_specs, static_cast<const void**>(buf.ptr), first, n, heads, group);
+        k_head_pointers<<<(n + 127) / 128, 128>>>(specs, n_specs, static_cast<const void**>(buf.ptr), first, n, heads);
         CUDA_CHECK(cudaGetLastError());
     }
-    // Spec j's pointers, from entry `from` on
-    const void* const* operator()(int j, int from = 0) const { return static_cast<const void* const*>(buf.ptr) + (int64_t)j * count + from; }
-    void* const* out(int j, int from = 0) const { return const_cast<void* const*>(reinterpret_cast<const void* const*>((*this)(j, from))); }
+    // Spec j's pointers
+    const void* const* operator()(int j) const { return static_cast<const void* const*>(buf.ptr) + (int64_t)j * count; }
+    void* const* out(int j) const { return const_cast<void* const*>((*this)(j)); }
 };
 
 PointerSpec spec(const void* base, Layout l, int group, size_t elem) { return {static_cast<const char*>(base), l.batch, l.head, group, (int)elem, false}; }
@@ -573,12 +570,18 @@ void add_mask(float* scores, const AttentionShape& s, int first_head, int64_t n)
     CUDA_CHECK(cudaGetLastError());
 }
 
-// Stores fp32 per-head sums [batch * heads, S, D] (contiguous) into dst laid out as l
-template <typename T>
-__global__ void k_store_heads(const float* src, T* dst, int64_t n, int heads, int S, int D, Layout l) {
+// A key/value head's gradient from its query heads': src holds [count, S, D] per query head (contiguous) for the
+// run of flat query heads starting at first, whole groups only; each group's sum, in fp32, goes to its key/value
+// head (flat first / group + j) in dst, laid out as l
+template <typename S, typename T>
+__global__ void k_sum_groups(const S* src, T* dst, int first, int count, int kv_heads, int group, int Sk, int D, Layout l) {
+    const int64_t per_head = (int64_t)Sk * D, n = (int64_t)(count / group) * per_head;
     for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += (int64_t)gridDim.x * blockDim.x) {
-        int64_t row = idx / D, d = idx - row * D, bh = row / S, i = row - bh * S, b = bh / heads, h = bh - b * heads;
-        store_as(dst + b * l.batch + h * l.head + i * l.row + d, src[idx]);
+        int64_t j = idx / per_head, e = idx - j * per_head, i = e / D, d = e - i * D;
+        float total = 0.0f;
+        for (int g = 0; g < group; ++g) total += to_float(src[(j * group + g) * per_head + e]);
+        int64_t kv = first / group + j, b = kv / kv_heads, h = kv - b * kv_heads;
+        store_as(dst + b * l.batch + h * l.head + i * l.row + d, total);
     }
 }
 
@@ -596,7 +599,6 @@ void forward_gemm(const void* q, const void* k, const void* v, void* out, float*
     Operand<T> qh(q, io, (int64_t)bh * Sq * D), kh(k, io, (int64_t)s.batch * Hkv * Sk * D), vh(v, io, (int64_t)s.batch * Hkv * Sk * D);
     const size_t elem = dtype_size(io);
     int chunk = heads_per_chunk(bh, ss, sizeof(float) + half_bytes<T>());
-    chunk = std::max(group, chunk / group * group);  // whole groups, so entries can be ordered by member
     DeviceBuffer scores((size_t)(chunk * ss) * sizeof(float));
     ScoresAs<T> probs(scores.f(), (size_t)(chunk * ss));
     HeadPointers ptrs(chunk, 6);
@@ -609,7 +611,7 @@ void forward_gemm(const void* q, const void* k, const void* v, void* out, float*
         ps.s[3] = scratch(probs.ptr, ss, sizeof(T));
         ps.s[4] = spec(vh.ptr, lv, group, sizeof(T));
         ps.s[5] = spec(out, lo, 1, elem);
-        ptrs.fill(ps, 6, h0, hc, H, group);
+        ptrs.fill(ps, 6, h0, hc, H);
         gemm_heads(false, true, Sq, Sk, D, s.scale, ptrs(0), lq.row, ptrs(1), lk.row, 0.0f, ptrs.out(2), Sk, hc, dt);
         add_mask(scores.f(), s, h0, hc * ss);
         k_attention_softmax<T><<<(unsigned)(hc * Sq), row_threads(Sk)>>>(scores.f(), probs.ptr, lse + (int64_t)h0 * Sq,
@@ -631,18 +633,19 @@ void backward_gemm(const void* q, const void* k, const void* v, const void* dout
     Operand<T> qh(q, io, (int64_t)bh * Sq * D), kh(k, io, kv_elems), vh(v, io, kv_elems), doh(dout, io, (int64_t)bh * Sq * D);
     const size_t elem = dtype_size(io);
     int chunk = heads_per_chunk(bh, ss, 2 * (sizeof(float) + half_bytes<T>()));
-    chunk = std::max(group, chunk / group * group);
+    chunk = std::max(group, chunk / group * group);  // whole groups, so each key/value head's sum is in one run
     DeviceBuffer scores((size_t)(chunk * ss) * sizeof(float)), dp((size_t)(chunk * ss) * sizeof(float));
     ScoresAs<T> probs(scores.f(), (size_t)(chunk * ss)), ds(dp.f(), (size_t)(chunk * ss));
-    // A key/value head's gradient sums its group's query heads, one GEMM per member; in fp32 when there is more
-    // than one, written out in the tensor's own dtype and layout at the end
+    // With shared key/value heads, dK and dV are first formed per query head (in T, one batched GEMM each), then
+    // each group is summed in fp32 into the key/value head it served
     const bool sum_group = group > 1;
-    const Layout lacc = {(int64_t)Hkv * Sk * D, (int64_t)Sk * D, (int64_t)D};
-    DeviceBuffer dk32(sum_group && dk ? (size_t)kv_elems * sizeof(float) : 0), dv32(sum_group && dv ? (size_t)kv_elems * sizeof(float) : 0);
-    const DType acc_dtype = sum_group ? DType::Float32 : io;
+    const int64_t per_head = (int64_t)Sk * D;
+    DeviceBuffer dk_heads(sum_group && dk ? (size_t)(chunk * per_head) * sizeof(T) : 0),
+                 dv_heads(sum_group && dv ? (size_t)(chunk * per_head) * sizeof(T) : 0);
+    const DType kv_out = sum_group ? dt : io;
     HeadPointers ptrs(chunk, 11);
     for (int h0 = 0; h0 < bh; h0 += chunk) {
-        int hc = std::min(chunk, bh - h0), per = hc / group;
+        int hc = std::min(chunk, bh - h0);
         PointerSpecs ps{};
         ps.s[0] = spec(qh.ptr, lq, 1, sizeof(T));
         ps.s[1] = spec(kh.ptr, lk, group, sizeof(T));
@@ -655,9 +658,9 @@ void backward_gemm(const void* q, const void* k, const void* v, const void* dout
         // A gradient that is not wanted gets some valid address; its GEMMs are skipped
         auto either = [](const void* p, const void* other) { return p ? p : other; };
         ps.s[8] = spec(either(dq, qh.ptr), lq, 1, elem);
-        ps.s[9] = sum_group ? spec(either(dk ? dk32.ptr : nullptr, kh.ptr), lacc, group, sizeof(float)) : spec(either(dk, kh.ptr), lk, 1, elem);
-        ps.s[10] = sum_group ? spec(either(dv ? dv32.ptr : nullptr, vh.ptr), lacc, group, sizeof(float)) : spec(either(dv, vh.ptr), lv, 1, elem);
-        ptrs.fill(ps, 11, h0, hc, H, group);
+        ps.s[9] = sum_group ? scratch(dk_heads.ptr, per_head, sizeof(T)) : spec(either(dk, kh.ptr), lk, 1, elem);
+        ps.s[10] = sum_group ? scratch(dv_heads.ptr, per_head, sizeof(T)) : spec(either(dv, vh.ptr), lv, 1, elem);
+        ptrs.fill(ps, 11, h0, hc, H);
         gemm_heads(false, true, Sq, Sk, D, s.scale, ptrs(0), lq.row, ptrs(1), lk.row, 0.0f, ptrs.out(4), Sk, hc, dt);
         int64_t n = hc * ss;
         add_mask(scores.f(), s, h0, n);
@@ -666,23 +669,19 @@ void backward_gemm(const void* q, const void* k, const void* v, const void* dout
                                                              lse + (int64_t)h0 * Sq, delta + (int64_t)h0 * Sq,
                                                              n, Sq, Sk, s.causal, s.past, s.scale);
         CUDA_CHECK(cudaGetLastError());
-        // Member g of every group in this run: entries [g * per, (g + 1) * per), one per key/value head
-        for (int g = 0; g < group; ++g) {
-            int from = g * per;
-            float beta = g > 0 ? 1.0f : 0.0f;
-            if (dv) gemm_heads(true, false, Sk, D, Sq, 1.0f, ptrs(6, from), Sk, ptrs(3, from), ldo.row, beta, ptrs.out(10, from),
-                               sum_group ? lacc.row : lv.row, per, dt, acc_dtype);  // P^T dO
-            if (dk) gemm_heads(true, false, Sk, D, Sq, 1.0f, ptrs(7, from), Sk, ptrs(0, from), lq.row, beta, ptrs.out(9, from),
-                               sum_group ? lacc.row : lk.row, per, dt, acc_dtype);  // dS^T Q
-        }
+        if (dv) gemm_heads(true, false, Sk, D, Sq, 1.0f, ptrs(6), Sk, ptrs(3), ldo.row, 0.0f, ptrs.out(10),
+                           sum_group ? D : lv.row, hc, dt, kv_out);  // P^T dO
+        if (dk) gemm_heads(true, false, Sk, D, Sq, 1.0f, ptrs(7), Sk, ptrs(0), lq.row, 0.0f, ptrs.out(9),
+                           sum_group ? D : lk.row, hc, dt, kv_out);  // dS^T Q
         if (dq) gemm_heads(false, false, Sq, D, Sk, 1.0f, ptrs(7), Sk, ptrs(1), lk.row, 0.0f, ptrs.out(8), lq.row, hc, dt, io);  // dS K
-    }
-    if (sum_group) {
-        DG_CUDA_DISPATCH_FLOAT(io, "cuda::attention_backward", {
-            if (dk) k_store_heads<scalar_t><<<grid_for(kv_elems, 256), 256>>>(dk32.f(), static_cast<scalar_t*>(dk), kv_elems, Hkv, Sk, D, lk);
-            if (dv) k_store_heads<scalar_t><<<grid_for(kv_elems, 256), 256>>>(dv32.f(), static_cast<scalar_t*>(dv), kv_elems, Hkv, Sk, D, lv);
-        });
-        CUDA_CHECK(cudaGetLastError());
+        if (sum_group) {
+            int64_t sums = (int64_t)(hc / group) * per_head;
+            DG_CUDA_DISPATCH_FLOAT(io, "cuda::attention_backward", {
+                if (dk) k_sum_groups<T, scalar_t><<<grid_for(sums, 256), 256>>>(static_cast<const T*>(dk_heads.ptr), static_cast<scalar_t*>(dk), h0, hc, Hkv, group, Sk, D, lk);
+                if (dv) k_sum_groups<T, scalar_t><<<grid_for(sums, 256), 256>>>(static_cast<const T*>(dv_heads.ptr), static_cast<scalar_t*>(dv), h0, hc, Hkv, group, Sk, D, lv);
+            });
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 
