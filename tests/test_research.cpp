@@ -1045,12 +1045,49 @@ static std::string values_distributions() {
                                {"Poisson", std::make_shared<Poisson>(p(3))},
                                {"Geometric", std::make_shared<Geometric>(p(0.3f))},
                                {"Bernoulli", std::make_shared<Bernoulli>(p(0.3f), true)},
-                               {"Binomial", std::make_shared<Binomial>(6, p(0.4f), true)}};
+                               {"Binomial", std::make_shared<Binomial>(6, p(0.4f), true)},
+                               {"Chi2", std::make_shared<Chi2>(p(3))},
+                               {"StudentT", std::make_shared<StudentT>(p(8), p(1), p(0.5f))}};
     for (auto& c : cases) {
         auto s = c.d->sample({40000});
         float m = mean(s)->item(), v = var(s)->item(), wm = c.d->mean()->item(), wv = c.d->variance()->item();
         if (std::fabs(m - wm) > 0.03f * std::max(1.0f, std::sqrt(wv)) * 1.5f) return c.name + " mean " + std::to_string(m) + ", expected " + std::to_string(wm);
         if (std::fabs(v - wv) > 0.06f * wv + 0.01f) return c.name + " variance " + std::to_string(v) + ", expected " + std::to_string(wv);
+    }
+    // Densities and entropies from their closed forms
+    CHECK(scalar(Cauchy(p(0), p(2)).log_prob(p(1)), (float)-std::log(2.5 * 3.14159265358979323846), 1e-5f));
+    CHECK(scalar(Cauchy(p(0), p(2)).entropy(), (float)std::log(8.0 * 3.14159265358979323846), 1e-5f));
+    CHECK(scalar(Chi2(p(4)).log_prob(p(2)), (float)(std::log(0.5) - 1.0), 1e-5f));
+    double t3 = std::lgamma(2.0) - std::lgamma(1.5) - 0.5 * std::log(3.0 * 3.14159265358979323846) - 2.0 * std::log(4.0 / 3.0);
+    CHECK(scalar(StudentT(p(3), p(0), p(1)).log_prob(p(1)), (float)t3, 1e-5f));
+    // StudentT: entropy against -E[log p], and the variance where it is infinite or undefined
+    {
+        StudentT t(p(5), p(-1), p(2));
+        auto draws = t.sample({100000});
+        CHECK(scalar(t.entropy(), -mean(t.log_prob(draws))->item(), 0.02f));
+        if (!std::isinf(StudentT(p(1.5f), p(0), p(1)).variance()->item())) return "StudentT variance for 1 < df <= 2 is not infinite";
+        if (!std::isnan(StudentT(p(0.8f), p(0), p(1)).variance()->item())) return "StudentT variance for df <= 1 is not NaN";
+    }
+    // Cauchy has no moments: half its draws fall within one scale of the location
+    {
+        auto draws = Cauchy(p(3), p(0.5f)).sample({40000});
+        CHECK(scalar(mean(le(abs(sub_scalar(draws, 3.0f)), 0.5f)), 0.5f, 0.01f));
+    }
+    // OneHotCategorical: one-hot draws at the categorical's frequencies, the same log_prob, and the
+    // straight-through gradient of rsample equal to that of the probabilities
+    {
+        auto logits = tensor({0.5f, -1.0f, 1.5f}, {3});
+        OneHotCategorical oh(logits);
+        auto draws = oh.sample({30000});
+        CHECK(near(sum(draws, -1, false), std::vector<float>(30000, 1.0f), 0.0f));
+        CHECK(near(mean(draws, 0, false), oh.mean(), 0.015f));
+        CHECK(near(oh.variance(), mul(oh.mean(), rsub_scalar(1.0f, oh.mean())), 1e-6f));
+        CHECK(scalar(oh.log_prob(tensor({0, 0, 1}, {3})), Categorical(logits).log_prob(tensor({2}, {1}))->item(), 1e-6f));
+        auto w = tensor({1, 2, 3}, {3});
+        auto l1 = tensor({0.5f, -1.0f, 1.5f}, {3}, Device::CPU, true), l2 = tensor({0.5f, -1.0f, 1.5f}, {3}, Device::CPU, true);
+        sum(mul(OneHotCategorical(l1).rsample(), w))->backward();
+        sum(mul(OneHotCategorical(l2).mean(), w))->backward();
+        CHECK(near(l1->grad, l2->grad, 1e-6f));
     }
     // KL against a Monte Carlo estimate
     Normal a(p(0.3f), p(0.8f)), b(p(-0.2f), p(1.1f));
@@ -1063,6 +1100,53 @@ static std::string values_distributions() {
     auto mvn = MultivariateNormal::from_covariance(tensor({1, -1}, {2}), cov);
     auto draws = sub(mvn.sample({50000}), tensor({1, -1}, {2}));
     CHECK(near(div_scalar(matmul(transpose(draws, 0, 1), draws), 50000.0f), cov, 0.06f));
+    return "";
+}
+
+// Attention masks, positions, and small helpers no other test reaches
+static std::string values_masks() {
+    const float M = -1e9f;
+    auto z = zeros({3, 3});
+    CHECK(near(masking::sliding_window_mask(z, 1), {0, M, M, 0, 0, M, M, 0, 0}, 0.0f));
+    CHECK(near(masking::prefix_causal_mask(z, 2), {0, 0, M, 0, 0, M, 0, 0, 0}, 0.0f));
+    CHECK(shape_is(masking::sliding_window_mask(zeros({2, 4, 3, 3}), 1), {2, 4, 3, 3}));  // over batch and heads
+    CHECK(expect_throw([&] { masking::sliding_window_mask(z, -1); }, "a negative window"));
+    CHECK(near(bool_mask(z, tensor({1, 0, 1, 1, 1, 0, 0, 1, 1}, {3, 3})), {0, M, 0, 0, 0, M, M, 0, 0}, 0.0f));
+    CHECK(near(masking::create_padding_mask(tensor({1, 1, 0, 1, 0, 0}, {2, 3})), {0, 0, M, 0, M, M}, 0.0f));
+    CHECK(shape_is(masking::create_padding_mask(ones({2, 3})), {2, 1, 1, 3}));
+    // Packed documents 0, 0, 1: causal within each, nothing across
+    auto doc = masking::document_causal_mask(tensor({0, 0, 1}, {3}));
+    CHECK(shape_is(doc, {1, 1, 3, 3}));
+    CHECK(near(doc, {0, M, M, 0, 0, M, M, M, 0}, 0.0f));
+    CHECK(shape_is(masking::document_causal_mask(zeros({2, 5})), {2, 1, 5, 5}));
+    // ALiBi with 6 heads: slopes 1/4, 1/16, 1/64, 1/256 for the first 4, then 1/2 and 1/8 (Press et al.)
+    auto alibi = masking::alibi_bias(6, 3, /*causal=*/false);
+    CHECK(shape_is(alibi, {1, 6, 3, 3}));
+    std::vector<float> slopes = {0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.5f, 0.125f}, want;
+    for (float m : slopes)
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) want.push_back(-m * (float)std::abs(i - j));
+    CHECK(near(alibi, want, 1e-7f));
+    CHECK(near(masking::alibi_bias(1, 2), {0, M, -0.00390625f, 0}, 1e-7f));  // one head: slope 2^-8; causal
+    // Sinusoidal positions: sin at even features, cos at odd, the angle shrinking by 10000^(2k / d)
+    auto pos = sinusoidal_positions(3, 4)->to_vector();
+    CHECK(near({pos[0], pos[1], pos[2], pos[3]}, {0, 1, 0, 1}, 1e-7f));
+    CHECK(near({pos[8], pos[9], pos[10], pos[11]}, {std::sin(2.0f), std::cos(2.0f), std::sin(0.02f), std::cos(0.02f)}, 1e-6f));
+    // Gradient clipping by value, the L1 loss under both names, and initializers
+    auto p = tensor({1, 1, 1}, {3}, Device::CPU, true);
+    p->grad = tensor({-3, 0.5f, 2}, {3});
+    optim::clip_grad_value_({p}, 1.0f);
+    CHECK(near(p->grad, {-1, 0.5f, 1}, 0.0f));
+    CHECK(scalar(l1loss(tensor({1, 2}, {2}), tensor({0, 4}, {2})), 1.5f));
+    CHECK(scalar(mae(tensor({1, 2}, {2}), tensor({0, 4}, {2})), 1.5f));
+    auto w = zeros({2, 3});
+    init::eye_(w);
+    CHECK(near(w, {1, 0, 0, 0, 1, 0}, 0.0f));
+    init::ones_(w);
+    CHECK(near(w, std::vector<float>(6, 1.0f), 0.0f));
+    init::uniform_(w, 2.0f, 3.0f);
+    for (float v : w->to_vector()) if (!(v >= 2.0f && v <= 3.0f)) return "uniform_ out of range: " + std::to_string(v);
+    CHECK(expect_throw([] { init::eye_(zeros({3})); }, "eye_ of a vector"));
     return "";
 }
 
@@ -1362,6 +1446,27 @@ static std::string schedules() {
     CHECK(near({pl.step(1.0f)}, {0.1f}, 1e-6f));
     optim::CyclicLR cy(0.0f, 1.0f, 2, 2);
     CHECK(near({cy.lr_at(0), cy.lr_at(1), cy.lr_at(2), cy.lr_at(3)}, {0, 0.5f, 1, 0.5f}, 1e-6f));
+    optim::ConstantLR co(0.3f);
+    co.step();
+    co.step();
+    CHECK(near({co.get_lr(), co.lr_at(1000)}, {0.3f, 0.3f}, 0.0f));
+    optim::LambdaLR la(2.0f, [](int64_t s) { return 1.0f / (float)(s + 1); });
+    CHECK(near({la.lr_at(0), la.lr_at(1), la.lr_at(3)}, {2, 1, 0.5f}, 1e-6f));
+    optim::PolynomialLR po(1.0f, 4, 2.0f);
+    CHECK(near({po.lr_at(0), po.lr_at(2), po.lr_at(4), po.lr_at(9)}, {1, 0.25f, 0, 0}, 1e-6f));
+    // step(opt) writes the rate into the optimizer
+    optim::SGD sgd(1.0f);
+    optim::StepLR half(1.0f, 1, 0.5f);
+    half.step(sgd);
+    CHECK(near({sgd.lr}, {0.5f}, 0.0f));
+    // Settings that divided by zero or never ended
+    CHECK(expect_throw([] { optim::StepLR(1.0f, 0); }, "StepLR with step_size 0"));
+    CHECK(expect_throw([] { optim::PolynomialLR(1.0f, 0); }, "PolynomialLR with total 0"));
+    CHECK(expect_throw([] { optim::CosineAnnealingWarmRestarts(1.0f, 0); }, "CosineAnnealingWarmRestarts with T0 0"));
+    CHECK(expect_throw([] { optim::CosineAnnealingWarmRestarts(1.0f, 4, 0); }, "CosineAnnealingWarmRestarts with T_mult 0"));
+    CHECK(expect_throw([] { optim::CyclicLR(0.0f, 1.0f, 0, 0); }, "CyclicLR with no steps"));
+    CHECK(expect_throw([] { optim::OneCycleLR(1.0f, 0); }, "OneCycleLR with total 0"));
+    CHECK(expect_throw([] { optim::SequentialLR({std::make_shared<optim::ConstantLR>(1.0f), std::make_shared<optim::ConstantLR>(1.0f), std::make_shared<optim::ConstantLR>(1.0f)}, {5, 2}); }, "SequentialLR with decreasing milestones"));
     return "";
 }
 static std::string averaging() {
@@ -1744,6 +1849,7 @@ int main(int argc, char** argv) {
     run("values/linalg", values_linalg);
     run("values/fft", values_fft);
     run("values/distributions", values_distributions);
+    run("values/masks", values_masks);
     run("values/gemm_shapes", gemm_shapes);
     run("values/parallel", parallel_behavior);
     run("layers/batch_norm", layer_batch_norm);

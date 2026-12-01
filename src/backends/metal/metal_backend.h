@@ -44,8 +44,6 @@ public:
     // Attention & Modern Masking
     virtual void causal_mask(const float* in, float* out, size_t batch, size_t seq_len) = 0;
     virtual void causal_mask_backward(const float* grad_out, float* grad_in, size_t batch, size_t seq_len) = 0;
-    virtual void sliding_window_mask(const float* in, float* out, size_t batch, size_t seq_len, size_t window_size) = 0;
-    virtual void sliding_window_mask_backward(const float* grad_out, float* grad_in, size_t batch, size_t seq_len, size_t window_size) = 0;
 
     virtual void synchronize() = 0;
 };
@@ -69,8 +67,6 @@ inline MetalBackend& MetalBackend::get() {
         void l1_loss_backward(const float*, const float*, float*, size_t, float) override {}
         void causal_mask(const float*, float*, size_t, size_t) override {}
         void causal_mask_backward(const float*, float*, size_t, size_t) override {}
-        void sliding_window_mask(const float*, float*, size_t, size_t, size_t) override {}
-        void sliding_window_mask_backward(const float*, float*, size_t, size_t, size_t) override {}
         void synchronize() override {}
     };
     static NullMetalBackend instance;

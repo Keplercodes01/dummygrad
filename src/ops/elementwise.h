@@ -202,6 +202,8 @@ inline TensorPtr where(const TensorPtr& cond, float a, const TensorPtr& b) {
 }
 // x with value wherever mask is nonzero
 inline TensorPtr masked_fill(const TensorPtr& x, const TensorPtr& mask, float value) { return where(mask, value, x); }
+// Attention scores where keep is nonzero, -1e9 elsewhere; the gradient passes where they are kept
+inline TensorPtr bool_mask(const TensorPtr& scores, const TensorPtr& keep) { return where(keep, scores, -1e9f); }
 
 // ---------------------------------------------------------------------------------------------
 // Functions of one tensor

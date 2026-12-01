@@ -282,6 +282,19 @@ public:
         return add(loc, mul(scale, mul(normal(shape, 0.0f, 1.0f, df->device), rsqrt(div(chi, df)))));
     }
     TensorPtr mean() const override { return where(gt(df, 1.0f), loc, std::numeric_limits<float>::quiet_NaN()); }
+    // scale^2 df / (df - 2) past 2, infinite on (1, 2], undefined below
+    TensorPtr variance() const override {
+        auto finite = div(mul(square(scale), df), sub_scalar(df, 2.0f));
+        auto above_one = where(gt(df, 1.0f), full_like(df->detach(), std::numeric_limits<float>::infinity()), std::numeric_limits<float>::quiet_NaN());
+        return where(gt(df, 2.0f), finite, above_one);
+    }
+    // (df + 1) / 2 (digamma((df + 1) / 2) - digamma(df / 2)) + log(sqrt(df) B(df / 2, 1 / 2)) + log(scale)
+    TensorPtr entropy() const override {
+        auto half = mul_scalar(df, 0.5f), up = mul_scalar(add_scalar(df, 1.0f), 0.5f);
+        auto log_beta = sub(add_scalar(lgamma(half), 0.57236494292470009f), lgamma(up));  // lgamma(1/2) = log(pi) / 2
+        auto t = mul(up, sub(digamma(up), digamma(half)));
+        return add(add(t, add(mul_scalar(log(df), 0.5f), log_beta)), log(scale));
+    }
 };
 
 class Bernoulli : public Distribution {
@@ -341,6 +354,10 @@ public:
     }
     TensorPtr entropy() const override { return base.entropy(); }
     TensorPtr mean() const override { return base.probs(); }
+    TensorPtr variance() const override {
+        auto p = base.probs();
+        return mul(p, rsub_scalar(1.0f, p));
+    }
 };
 class Poisson : public Distribution {
 public:

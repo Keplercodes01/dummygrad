@@ -86,10 +86,6 @@ namespace cuda {
 
     void causal_mask(const float* in, float* out, int batch, int rows, int cols);
     void causal_mask_backward(const float* grad_out, float* grad_in, int batch, int rows, int cols);
-    void sliding_window_mask(const float* in, float* out, int batch, int rows, int cols, int window_size);
-    void sliding_window_mask_backward(const float* grad_out, float* grad_in, int batch, int rows, int cols, int window_size);
-    void prefix_causal_mask(const float* in, float* out, int batch, int rows, int cols, int prefix_len);
-    void prefix_causal_mask_backward(const float* grad_out, float* grad_in, int batch, int rows, int cols, int prefix_len);
 
     // ---- cuda_core_ops.cu: deterministic training-step kernels ----
 
@@ -154,8 +150,6 @@ namespace cuda {
                                  int64_t n, float divisor);
 
     // Boolean mask: out = (m == 0) ? -1e9 : a; the gradient passes where m != 0
-    void bool_mask_forward(const float* a, const float* m, float* out, int64_t n);
-    void bool_mask_backward(const float* g, const float* m, float* ga, int64_t n);
 
     // im2col / col2im with dilation 1: col is [batch, C * kH * kW, H_out, W_out]. col2im writes
     // (does not accumulate into) x, summing deterministically.

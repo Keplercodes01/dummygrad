@@ -615,22 +615,6 @@ __global__ void k_loss_backward(int kind, const float* p, const float* t, const 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Boolean mask: masked (m == 0) scores become -1e9 and pass no gradient
-// ---------------------------------------------------------------------------------------------
-
-__global__ void k_bool_mask_forward(const float* a, const float* m, float* out, int64_t n) {
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
-        out[i] = (m[i] == 0.0f) ? -1e9f : a[i];
-    }
-}
-
-__global__ void k_bool_mask_backward(const float* g, const float* m, float* ga, int64_t n) {
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
-        ga[i] = (m[i] != 0.0f) ? g[i] : 0.0f;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // im2col / col2im (dilation 1), laid out as im2col_cpu / col2im_cpu in ops/functional.h:
 // col [batch, C * kH * kW, H_out, W_out], channel c_col = (c * kH + kh) * kW + kw
 // ---------------------------------------------------------------------------------------------
@@ -935,18 +919,6 @@ void pointwise_loss_backward(int kind, const float* pred, const float* target, c
                              float divisor) {
     if (n == 0) return;
     k_loss_backward<<<grid_for(n), kThreads>>>(kind, pred, target, dloss, grad, n, divisor);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void bool_mask_forward(const float* a, const float* m, float* out, int64_t n) {
-    if (n == 0) return;
-    k_bool_mask_forward<<<grid_for(n), kThreads>>>(a, m, out, n);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void bool_mask_backward(const float* g, const float* m, float* ga, int64_t n) {
-    if (n == 0) return;
-    k_bool_mask_backward<<<grid_for(n), kThreads>>>(g, m, ga, n);
     CUDA_CHECK(cudaGetLastError());
 }
 

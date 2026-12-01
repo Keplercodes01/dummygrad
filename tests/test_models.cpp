@@ -8,6 +8,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <set>
@@ -967,6 +968,93 @@ static std::string lora() {
     return "";
 }
 
+// SelfAttention against attention written out, and the file readers on good and broken files
+static std::string attention_and_files() {
+    manual_seed(5);
+    SelfAttention attn(4, /*causal=*/true);
+    auto x = normal({1, 3, 4}, 0.0f, 1.0f);
+    {
+        NoGradGuard no_grad;
+        auto q = attn.W_q.forward(x), k = attn.W_k.forward(x), v = attn.W_v.forward(x);
+        auto scores = div_scalar(matmul(q, transpose(k, -2, -1)), 2.0f);  // sqrt(d_k) = 2
+        auto want = matmul(softmax(causal_mask(scores)), v);
+        CHECK(near(attn.forward(x), want, 1e-5f));
+        // A [time, d_model] input is one sequence
+        CHECK(near(attn.forward(reshape(x, {3, 4})), reshape(want, {3, 4}), 1e-5f));
+    }
+
+    TempDir dir("files");
+    write_file(dir.path + "/five", "hello");
+    {
+        MappedFile f(dir.path + "/five");
+        if (f.size() != 5 || std::string(reinterpret_cast<const char*>(f.data()), 5) != "hello") return "MappedFile read other bytes";
+    }
+    write_file(dir.path + "/empty", "");
+    if (MappedFile(dir.path + "/empty").size() != 0) return "an empty MappedFile has bytes";
+    CHECK(expect_throw([&] { MappedFile(dir.path + "/missing"); }, "a missing file"));
+    CHECK(expect_throw([&] { MappedFile m(dir.path); }, "a directory"));
+
+    auto a = tensor({1, 2, 3, 4, 5, 6}, {2, 3});
+    io::save_safetensors(dir.path + "/t.safetensors", {{"a", a}});
+    {
+        io::SafeTensorsFile f(dir.path + "/t.safetensors");
+        if (!f.has("a") || f.has("b") || f.entries().size() != 1) return "SafeTensorsFile entries";
+        CHECK(near(f.read("a"), a, 0.0f));
+        CHECK(expect_throw([&] { f.read("b"); }, "reading a tensor the file lacks"));
+    }
+    // Cut short, or with a header longer than the file
+    std::ifstream in(dir.path + "/t.safetensors", std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    write_file(dir.path + "/cut.safetensors", bytes.substr(0, bytes.size() - 4));
+    CHECK(expect_throw([&] { io::SafeTensorsFile(dir.path + "/cut.safetensors"); }, "a truncated safetensors file"));
+    std::string long_header = bytes;
+    long_header[6] = 1;  // the header length's seventh byte: 2^48 bytes
+    write_file(dir.path + "/long.safetensors", long_header);
+    CHECK(expect_throw([&] { io::SafeTensorsFile(dir.path + "/long.safetensors"); }, "a header longer than the file"));
+    write_file(dir.path + "/tiny.safetensors", "abc");
+    return expect_throw([&] { io::SafeTensorsFile(dir.path + "/tiny.safetensors"); }, "a file shorter than its header length");
+}
+
+// MARS: shapes, learning a simple motion, and rollout past its context
+static std::string mars_model() {
+    manual_seed(9);
+    MARSConfig c;
+    c.action_dim = 3;
+    c.d_model = 8;
+    c.n_heads = 2;
+    c.n_layers = 1;
+    c.max_seq_len = 6;
+    MARS model(c);
+    CHECK(shape_is(model.forward(zeros({2, 5, 3})), {2, 5, 3}));
+    CHECK(shape_is(model.forward(zeros({5, 3})), {5, 3}));
+    CHECK(expect_throw([&] { model.forward(zeros({1, 7, 3})); }, "a sequence past max_seq_len"));
+    CHECK(expect_throw([&] { model.forward(zeros({1, 5, 4})); }, "the wrong action_dim"));
+    CHECK(expect_throw([&] { model.compute_loss(zeros({1, 1, 3})); }, "a one-frame trajectory"));
+    // A trajectory moving at constant speed: next-frame prediction should learn it
+    std::vector<float> v;
+    for (int t = 0; t < 6; ++t)
+        for (int k = 0; k < 3; ++k) v.push_back(0.1f * (float)t * (float)(k + 1));
+    auto traj = tensor(v, {1, 6, 3});
+    Adam opt(0.01f);
+    auto params = model.parameters();
+    float first = 0.0f, last = 0.0f;
+    for (int step = 0; step < 60; ++step) {
+        model.zero_grad();
+        auto loss = model.compute_loss(traj);
+        loss->backward();
+        (step == 0 ? first : last) = loss->item();
+        opt.step(params);
+    }
+    if (!(last < 0.5f * first)) return "MARS did not learn: loss " + std::to_string(first) + " -> " + std::to_string(last);
+    // Rollout keeps the seed, adds frames along time, and slides past max_seq_len
+    auto seed = slice(traj, 1, 0, 4);
+    auto rolled = model.rollout(seed, 5);
+    CHECK(shape_is(rolled, {1, 9, 3}));
+    CHECK(near(slice(rolled, 1, 0, 4), seed, 0.0f));
+    if (rolled->requires_grad) return "rollout recorded a graph";
+    return "";
+}
+
 static std::string no_bias_linear() {
     Linear l(3, 2, 0.0f, /*use_bias=*/false);
     if (l.b || l.parameters().size() != 1) return "a bias-free layer has a bias";
@@ -1295,6 +1383,8 @@ int main(int argc, char** argv) {
     run("tokenizer_splitting", tokenizer_splitting);
     run("tokenizer_training", tokenizer_training);
     run("tokenizer_files", tokenizer_files);
+    run("attention_and_files", attention_and_files);
+    run("mars", mars_model);
     run("no_bias_linear", no_bias_linear);
     run("lora", lora);
     run("experts", experts);
