@@ -517,9 +517,6 @@ __global__ void k_attention_add_mask(float* scores, const float* mask, int64_t b
 // Over rows of fp32 scaled scores: probs = softmax(S) as T (in place when T is float), with keys
 // past the last one the query may see masked to zero when causal; saves each row's log-sum-exp. One block
 // per row (head * Sq + query).
-// A row of up to kSoftmaxPer * blockDim.x visible keys is read once, into registers, instead of once per pass
-constexpr int kSoftmaxPer = 8;
-
 template <typename T>
 __global__ void k_attention_softmax(float* scores, T* probs, float* lse, int Sq, int Sk, bool causal, int past) {
     int64_t row = blockIdx.x;
@@ -527,42 +524,6 @@ __global__ void k_attention_softmax(float* scores, T* probs, float* lse, int Sq,
     float* r = scores + row * Sk;
     T* pr = probs + row * Sk;
     int n = causal ? min(Sk, i + past + 1) : Sk;
-    if (n <= kSoftmaxPer * (int)blockDim.x) {  // the same for every thread of the block
-        float v[kSoftmaxPer];
-        float m = -INFINITY;
-#pragma unroll
-        for (int t = 0; t < kSoftmaxPer; ++t) {
-            int j = threadIdx.x + t * blockDim.x;
-            v[t] = j < n ? r[j] : -INFINITY;
-            m = fmaxf(m, v[t]);
-        }
-        float row_max = block_reduce_max(m);
-        __shared__ float f_max, f_inv;
-        if (threadIdx.x == 0) f_max = row_max;
-        __syncthreads();
-        m = f_max;
-        float l = 0.0f;
-#pragma unroll
-        for (int t = 0; t < kSoftmaxPer; ++t) {
-            int j = threadIdx.x + t * blockDim.x;
-            v[t] = j < n ? expf(v[t] - m) : 0.0f;
-            l += v[t];
-        }
-        float total = block_reduce_sum(l);
-        if (threadIdx.x == 0) {
-            f_inv = 1.0f / total;
-            lse[row] = m + logf(total);
-        }
-        __syncthreads();  // every read of the row is done: with T = float, probs is the row itself
-        float inv = f_inv;
-#pragma unroll
-        for (int t = 0; t < kSoftmaxPer; ++t) {
-            int j = threadIdx.x + t * blockDim.x;
-            if (j < Sk) store_as(pr + j, v[t] * inv);
-        }
-        for (int j = threadIdx.x + kSoftmaxPer * blockDim.x; j < Sk; j += blockDim.x) store_as(pr + j, 0.0f);  // masked keys
-        return;
-    }
     float m = -INFINITY;
     for (int j = threadIdx.x; j < n; j += blockDim.x) m = fmaxf(m, r[j]);
     float row_max = block_reduce_max(m);
