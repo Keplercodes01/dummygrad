@@ -162,14 +162,26 @@ __global__ void k_attention_forward(const float* q, const float* k, const float*
     }
 }
 
-// delta_i = dO_i . O_i, one warp per row
+// Element strides of batch, head and position of a [batch, heads, time, D] operand (D contiguous)
+struct Layout {
+    int64_t batch, head, row;
+};
+// The given strides, or those of contiguous [batch, heads, time, D] when all are zero
+Layout layout_of(const int64_t strides[3], int heads, int time, int D) {
+    if (strides[0] == 0 && strides[1] == 0 && strides[2] == 0) return {(int64_t)heads * time * D, (int64_t)time * D, (int64_t)D};
+    return {strides[0], strides[1], strides[2]};
+}
+
+// delta_i = dO_i . O_i, one warp per row; row = (b * heads + h) * Sq + i
 template <typename T>
-__global__ void k_attention_delta(const T* out, const T* dout, float* delta, int64_t rows, int D) {
+__global__ void k_attention_delta(const T* out, const T* dout, float* delta, int64_t rows, int D, int heads, int Sq,
+                                  Layout lo, Layout ld) {
     int64_t row = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     if (row >= rows) return;  // whole warps exit together
-    const T* o = out + row * D;
-    const T* g = dout + row * D;
+    int64_t bh = row / Sq, i = row - bh * Sq, b = bh / heads, h = bh - b * heads;
+    const T* o = out + b * lo.batch + h * lo.head + i * lo.row;
+    const T* g = dout + b * ld.batch + h * ld.head + i * ld.row;
     float s = 0.0f;
     for (int d = lane; d < D; d += 32) s += to_float(o[d]) * to_float(g[d]);
     for (int offset = 16; offset > 0; offset /= 2) s += __shfl_down_sync(0xffffffff, s, offset);
@@ -383,14 +395,61 @@ int heads_per_chunk(int bh, int64_t scores, size_t bytes_per_score) {
     return (int)std::max<size_t>(1, std::min<size_t>(bh, kGemmScratchBytes / per_head));
 }
 
-// Row-major strided-batched GEMM: C[b] = alpha * op(A[b]) op(B[b]) with op(A) [m, k], op(B) [k, n]
-// and C [m, n] fp32. A is stored [m, k] ([k, m] if trans_a) and B [k, n] ([n, k] if trans_b), both
-// of the compute dtype. cuBLAS is column-major, so this computes C^T = op(B)^T op(A)^T.
-void gemm_batched(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const void* A, int64_t stride_a,
-                  const void* B, int64_t stride_b, void* C, int64_t stride_c, int batch, DType compute,
-                  DType c_dtype = DType::Float32) {
-    gemm_strided_batched(trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, trans_a ? CUBLAS_OP_T : CUBLAS_OP_N, n, m, k, alpha,
-                         B, trans_b ? k : n, stride_b, A, trans_a ? m : k, stride_a, 0.0f, C, n, stride_c, batch, compute, c_dtype);
+// Where one operand's matrices start, for a run of heads. Matrices of key/value heads serve `group` query heads
+// each; a local operand is a scratch buffer holding the run's matrices one after another, `batch` apart.
+struct PointerSpec {
+    const char* base;
+    int64_t batch, head;  // element strides
+    int group;
+    int elem;  // bytes per element
+    bool local;
+};
+constexpr int kMaxSpecs = 12;
+struct PointerSpecs {
+    PointerSpec s[kMaxSpecs];
+};
+
+// For entry i of a run of count heads starting at flat head first (b * heads + h): one pointer per spec, at
+// ptrs[spec * count + i]. Entries are ordered by h % group first, so the heads that share a key/value head with
+// the same offset in their group sit next to each other: GEMMs that sum over a group take one slice per member.
+__global__ void k_head_pointers(PointerSpecs specs, int n_specs, const void** ptrs, int first, int count, int heads, int group) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    int per = count / group, member = i / per, kv = i - member * per;
+    int flat = first + kv * group + member, b = flat / heads, h = flat - b * heads;
+    for (int j = 0; j < n_specs; ++j) {
+        const PointerSpec& p = specs.s[j];
+        int64_t off = p.local ? (int64_t)(flat - first) * p.batch : (int64_t)b * p.batch + (int64_t)(h / p.group) * p.head;
+        ptrs[(int64_t)j * count + i] = p.base + off * p.elem;
+    }
+}
+
+// Device arrays of matrix pointers for a run of heads, refilled per run
+struct HeadPointers {
+    DeviceBuffer buf;
+    int count = 0;
+    HeadPointers(int capacity, int n_specs) : buf((size_t)capacity * n_specs * sizeof(void*)) {}
+    void fill(const PointerSpecs& specs, int n_specs, int first, int n, int heads, int group) {
+        count = n;
+        k_head_pointers<<<(n + 127) / 128, 128>>>(specs, n_specs, static_cast<const void**>(buf.ptr), first, n, heads, group);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    // Spec j's pointers, from entry `from` on
+    const void* const* operator()(int j, int from = 0) const { return static_cast<const void* const*>(buf.ptr) + (int64_t)j * count + from; }
+    void* const* out(int j, int from = 0) const { return const_cast<void* const*>(reinterpret_cast<const void* const*>((*this)(j, from))); }
+};
+
+PointerSpec spec(const void* base, Layout l, int group, size_t elem) { return {static_cast<const char*>(base), l.batch, l.head, group, (int)elem, false}; }
+PointerSpec scratch(const void* base, int64_t per_head, size_t elem) { return {static_cast<const char*>(base), per_head, 0, 1, (int)elem, true}; }
+
+// Row-major C[i] = alpha op(A[i]) op(B[i]) + beta C[i] over pointer arrays: op(A) [m, k], op(B) [k, n], C [m, n].
+// lda, ldb and ldc are the row strides of A ([m, k], or [k, m] with trans_a), B ([k, n] or [n, k]) and C as stored.
+// cuBLAS is column-major, so this computes C^T = op(B)^T op(A)^T.
+void gemm_heads(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const void* const* A, int64_t lda,
+                const void* const* B, int64_t ldb, float beta, void* const* C, int64_t ldc, int batch, DType compute,
+                DType c_dtype = DType::Float32) {
+    gemm_pointer_batched(trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, trans_a ? CUBLAS_OP_T : CUBLAS_OP_N, n, m, k, alpha,
+                         B, (int)ldb, A, (int)lda, beta, C, (int)ldc, batch, compute, c_dtype);
 }
 
 // GEMM element type for each compute dtype
@@ -404,7 +463,8 @@ __device__ __forceinline__ void store_as(__half* p, float v) { *p = __float2half
 __device__ __forceinline__ void store_as(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 
 // A device array of io elements as a GEMM operand of type T: the array itself when it already has that
-// type, else a rounded copy that lives as long as the operand
+// type, else a rounded copy that lives as long as the operand. n is the array's whole extent: a converted
+// operand must be dense (in any order of its dimensions), so the copy keeps its strides.
 template <typename T>
 struct Operand {
     std::unique_ptr<DeviceBuffer> copy;
@@ -513,56 +573,116 @@ void add_mask(float* scores, const AttentionShape& s, int first_head, int64_t n)
     CUDA_CHECK(cudaGetLastError());
 }
 
-// T is the GEMM element type: float, or __half / __nv_bfloat16 under autocast. Scores, softmax and
-// lse are fp32 either way; only the GEMM operands are rounded to T.
+// Stores fp32 per-head sums [batch * heads, S, D] (contiguous) into dst laid out as l
 template <typename T>
-void forward_gemm(const void* q, const void* k, const void* v, void* out_io, float* lse, const AttentionShape& s, DType io) {
+__global__ void k_store_heads(const float* src, T* dst, int64_t n, int heads, int S, int D, Layout l) {
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += (int64_t)gridDim.x * blockDim.x) {
+        int64_t row = idx / D, d = idx - row * D, bh = row / S, i = row - bh * S, b = bh / heads, h = bh - b * heads;
+        store_as(dst + b * l.batch + h * l.head + i * l.row + d, src[idx]);
+    }
+}
+
+// T is the GEMM element type: float, or __half / __nv_bfloat16 under autocast. Scores, softmax and
+// lse are fp32 either way; only the GEMM operands are rounded to T. Every operand may have its own layout
+// (Layout), and key/value heads may serve several query heads: each GEMM is a batched one over pointers.
+template <typename T>
+void forward_gemm(const void* q, const void* k, const void* v, void* out, float* lse, const AttentionShape& s, DType io) {
     constexpr DType dt = gemm_dtype<T>();
-    const int bh = s.batch * s.heads, Sq = s.queries, Sk = s.keys, D = s.head_dim;
-    const int64_t hq = (int64_t)Sq * D, hk = (int64_t)Sk * D, ss = (int64_t)Sq * Sk;
-    Operand<T> qh(q, io, bh * hq), kh(k, io, bh * hk), vh(v, io, bh * hk);
-    char* out = static_cast<char*>(out_io);
-    int64_t elem = (int64_t)dtype_size(io);
+    const int H = s.heads, Hkv = s.kv_heads > 0 ? s.kv_heads : H, group = H / Hkv;
+    const int bh = s.batch * H, Sq = s.queries, Sk = s.keys, D = s.head_dim;
+    const int64_t ss = (int64_t)Sq * Sk;
+    const Layout lq = layout_of(s.q_strides, H, Sq, D), lk = layout_of(s.k_strides, Hkv, Sk, D),
+                 lv = layout_of(s.v_strides, Hkv, Sk, D), lo = layout_of(s.o_strides, H, Sq, D);
+    Operand<T> qh(q, io, (int64_t)bh * Sq * D), kh(k, io, (int64_t)s.batch * Hkv * Sk * D), vh(v, io, (int64_t)s.batch * Hkv * Sk * D);
+    const size_t elem = dtype_size(io);
     int chunk = heads_per_chunk(bh, ss, sizeof(float) + half_bytes<T>());
+    chunk = std::max(group, chunk / group * group);  // whole groups, so entries can be ordered by member
     DeviceBuffer scores((size_t)(chunk * ss) * sizeof(float));
     ScoresAs<T> probs(scores.f(), (size_t)(chunk * ss));
+    HeadPointers ptrs(chunk, 6);
     for (int h0 = 0; h0 < bh; h0 += chunk) {
         int hc = std::min(chunk, bh - h0);
-        gemm_batched(false, true, Sq, Sk, D, s.scale, qh.ptr + h0 * hq, hq, kh.ptr + h0 * hk, hk, scores.f(), ss, hc, dt);
+        PointerSpecs ps{};
+        ps.s[0] = spec(qh.ptr, lq, 1, sizeof(T));
+        ps.s[1] = spec(kh.ptr, lk, group, sizeof(T));
+        ps.s[2] = scratch(scores.f(), ss, sizeof(float));
+        ps.s[3] = scratch(probs.ptr, ss, sizeof(T));
+        ps.s[4] = spec(vh.ptr, lv, group, sizeof(T));
+        ps.s[5] = spec(out, lo, 1, elem);
+        ptrs.fill(ps, 6, h0, hc, H, group);
+        gemm_heads(false, true, Sq, Sk, D, s.scale, ptrs(0), lq.row, ptrs(1), lk.row, 0.0f, ptrs.out(2), Sk, hc, dt);
         add_mask(scores.f(), s, h0, hc * ss);
         k_attention_softmax<T><<<(unsigned)(hc * Sq), row_threads(Sk)>>>(scores.f(), probs.ptr, lse + (int64_t)h0 * Sq,
                                                                         Sq, Sk, s.causal, s.past);
         CUDA_CHECK(cudaGetLastError());
-        gemm_batched(false, false, Sq, D, Sk, 1.0f, probs.ptr, ss, vh.ptr + h0 * hk, hk, out + h0 * hq * elem, hq, hc, dt, io);
+        gemm_heads(false, false, Sq, D, Sk, 1.0f, ptrs(3), Sk, ptrs(4), lv.row, 0.0f, ptrs.out(5), lo.row, hc, dt, io);
     }
 }
 
 template <typename T>
 void backward_gemm(const void* q, const void* k, const void* v, const void* dout, const float* lse, const float* delta,
-                   void* dq_io, void* dk_io, void* dv_io, const AttentionShape& s, DType io) {
+                   void* dq, void* dk, void* dv, const AttentionShape& s, DType io) {
     constexpr DType dt = gemm_dtype<T>();
-    const int bh = s.batch * s.heads, Sq = s.queries, Sk = s.keys, D = s.head_dim;
-    const int64_t hq = (int64_t)Sq * D, hk = (int64_t)Sk * D, ss = (int64_t)Sq * Sk;
-    Operand<T> qh(q, io, bh * hq), kh(k, io, bh * hk), vh(v, io, bh * hk), doh(dout, io, bh * hq);
-    char *dq = static_cast<char*>(dq_io), *dk = static_cast<char*>(dk_io), *dv = static_cast<char*>(dv_io);
-    int64_t elem = (int64_t)dtype_size(io);
+    const int H = s.heads, Hkv = s.kv_heads > 0 ? s.kv_heads : H, group = H / Hkv;
+    const int bh = s.batch * H, Sq = s.queries, Sk = s.keys, D = s.head_dim;
+    const int64_t ss = (int64_t)Sq * Sk, kv_elems = (int64_t)s.batch * Hkv * Sk * D;
+    const Layout lq = layout_of(s.q_strides, H, Sq, D), lk = layout_of(s.k_strides, Hkv, Sk, D),
+                 lv = layout_of(s.v_strides, Hkv, Sk, D), ldo = layout_of(s.do_strides, H, Sq, D);
+    Operand<T> qh(q, io, (int64_t)bh * Sq * D), kh(k, io, kv_elems), vh(v, io, kv_elems), doh(dout, io, (int64_t)bh * Sq * D);
+    const size_t elem = dtype_size(io);
     int chunk = heads_per_chunk(bh, ss, 2 * (sizeof(float) + half_bytes<T>()));
+    chunk = std::max(group, chunk / group * group);
     DeviceBuffer scores((size_t)(chunk * ss) * sizeof(float)), dp((size_t)(chunk * ss) * sizeof(float));
     ScoresAs<T> probs(scores.f(), (size_t)(chunk * ss)), ds(dp.f(), (size_t)(chunk * ss));
+    // A key/value head's gradient sums its group's query heads, one GEMM per member; in fp32 when there is more
+    // than one, written out in the tensor's own dtype and layout at the end
+    const bool sum_group = group > 1;
+    const Layout lacc = {(int64_t)Hkv * Sk * D, (int64_t)Sk * D, (int64_t)D};
+    DeviceBuffer dk32(sum_group && dk ? (size_t)kv_elems * sizeof(float) : 0), dv32(sum_group && dv ? (size_t)kv_elems * sizeof(float) : 0);
+    const DType acc_dtype = sum_group ? DType::Float32 : io;
+    HeadPointers ptrs(chunk, 11);
     for (int h0 = 0; h0 < bh; h0 += chunk) {
-        int hc = std::min(chunk, bh - h0);
-        int64_t oq = h0 * hq, ok = h0 * hk;
-        gemm_batched(false, true, Sq, Sk, D, s.scale, qh.ptr + oq, hq, kh.ptr + ok, hk, scores.f(), ss, hc, dt);
+        int hc = std::min(chunk, bh - h0), per = hc / group;
+        PointerSpecs ps{};
+        ps.s[0] = spec(qh.ptr, lq, 1, sizeof(T));
+        ps.s[1] = spec(kh.ptr, lk, group, sizeof(T));
+        ps.s[2] = spec(vh.ptr, lv, group, sizeof(T));
+        ps.s[3] = spec(doh.ptr, ldo, 1, sizeof(T));
+        ps.s[4] = scratch(scores.f(), ss, sizeof(float));
+        ps.s[5] = scratch(dp.f(), ss, sizeof(float));
+        ps.s[6] = scratch(probs.ptr, ss, sizeof(T));
+        ps.s[7] = scratch(ds.ptr, ss, sizeof(T));
+        // A gradient that is not wanted gets some valid address; its GEMMs are skipped
+        auto either = [](const void* p, const void* other) { return p ? p : other; };
+        ps.s[8] = spec(either(dq, qh.ptr), lq, 1, elem);
+        ps.s[9] = sum_group ? spec(either(dk ? dk32.ptr : nullptr, kh.ptr), lacc, group, sizeof(float)) : spec(either(dk, kh.ptr), lk, 1, elem);
+        ps.s[10] = sum_group ? spec(either(dv ? dv32.ptr : nullptr, vh.ptr), lacc, group, sizeof(float)) : spec(either(dv, vh.ptr), lv, 1, elem);
+        ptrs.fill(ps, 11, h0, hc, H, group);
+        gemm_heads(false, true, Sq, Sk, D, s.scale, ptrs(0), lq.row, ptrs(1), lk.row, 0.0f, ptrs.out(4), Sk, hc, dt);
         int64_t n = hc * ss;
         add_mask(scores.f(), s, h0, n);
-        gemm_batched(false, true, Sq, Sk, D, 1.0f, doh.ptr + oq, hq, vh.ptr + ok, hk, dp.f(), ss, hc, dt);
+        gemm_heads(false, true, Sq, Sk, D, 1.0f, ptrs(3), ldo.row, ptrs(2), lv.row, 0.0f, ptrs.out(5), Sk, hc, dt);
         k_attention_grad_scores<T><<<grid_for(n, 256), 256>>>(scores.f(), dp.f(), probs.ptr, ds.ptr,
                                                              lse + (int64_t)h0 * Sq, delta + (int64_t)h0 * Sq,
                                                              n, Sq, Sk, s.causal, s.past, s.scale);
         CUDA_CHECK(cudaGetLastError());
-        if (dv) gemm_batched(true, false, Sk, D, Sq, 1.0f, probs.ptr, ss, doh.ptr + oq, hq, dv + ok * elem, hk, hc, dt, io);  // P^T dO
-        if (dk) gemm_batched(true, false, Sk, D, Sq, 1.0f, ds.ptr, ss, qh.ptr + oq, hq, dk + ok * elem, hk, hc, dt, io);      // dS^T Q
-        if (dq) gemm_batched(false, false, Sq, D, Sk, 1.0f, ds.ptr, ss, kh.ptr + ok, hk, dq + oq * elem, hq, hc, dt, io);     // dS K
+        // Member g of every group in this run: entries [g * per, (g + 1) * per), one per key/value head
+        for (int g = 0; g < group; ++g) {
+            int from = g * per;
+            float beta = g > 0 ? 1.0f : 0.0f;
+            if (dv) gemm_heads(true, false, Sk, D, Sq, 1.0f, ptrs(6, from), Sk, ptrs(3, from), ldo.row, beta, ptrs.out(10, from),
+                               sum_group ? lacc.row : lv.row, per, dt, acc_dtype);  // P^T dO
+            if (dk) gemm_heads(true, false, Sk, D, Sq, 1.0f, ptrs(7, from), Sk, ptrs(0, from), lq.row, beta, ptrs.out(9, from),
+                               sum_group ? lacc.row : lk.row, per, dt, acc_dtype);  // dS^T Q
+        }
+        if (dq) gemm_heads(false, false, Sq, D, Sk, 1.0f, ptrs(7), Sk, ptrs(1), lk.row, 0.0f, ptrs.out(8), lq.row, hc, dt, io);  // dS K
+    }
+    if (sum_group) {
+        DG_CUDA_DISPATCH_FLOAT(io, "cuda::attention_backward", {
+            if (dk) k_store_heads<scalar_t><<<grid_for(kv_elems, 256), 256>>>(dk32.f(), static_cast<scalar_t*>(dk), kv_elems, Hkv, Sk, D, lk);
+            if (dv) k_store_heads<scalar_t><<<grid_for(kv_elems, 256), 256>>>(dv32.f(), static_cast<scalar_t*>(dv), kv_elems, Hkv, Sk, D, lv);
+        });
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -574,7 +694,13 @@ int attention_gemm_max_seq() { return g_gemm_max_seq; }
 // Past the GEMM limit the tiled kernels keep memory linear in seq. They only know square self-attention with head
 // dims up to 128; everything else takes the GEMM path anyway, a chunk of heads (at least one) at a time.
 AttentionImpl attention_impl(const AttentionShape& s) {
-    bool tiled = s.queries == s.keys && s.past == 0 && !s.mask && s.queries > g_gemm_max_seq && s.head_dim <= 128;
+    bool plain = (s.kv_heads == 0 || s.kv_heads == s.heads) &&
+                 std::all_of(s.q_strides, s.q_strides + 3, [](int64_t x) { return x == 0; }) &&
+                 std::all_of(s.k_strides, s.k_strides + 3, [](int64_t x) { return x == 0; }) &&
+                 std::all_of(s.v_strides, s.v_strides + 3, [](int64_t x) { return x == 0; }) &&
+                 std::all_of(s.o_strides, s.o_strides + 3, [](int64_t x) { return x == 0; }) &&
+                 std::all_of(s.do_strides, s.do_strides + 3, [](int64_t x) { return x == 0; });
+    bool tiled = plain && s.queries == s.keys && s.past == 0 && !s.mask && s.queries > g_gemm_max_seq && s.head_dim <= 128;
     return tiled ? AttentionImpl::Tiled : AttentionImpl::Gemm;
 }
 
@@ -615,9 +741,11 @@ void attention_backward(const void* q, const void* k, const void* v, const void*
     if (bh == 0 || s.queries == 0) return;
     int64_t rows = (int64_t)bh * s.queries;
     DeviceBuffer delta((size_t)rows * sizeof(float));
+    const Layout lo = layout_of(s.o_strides, s.heads, s.queries, s.head_dim), ldo = layout_of(s.do_strides, s.heads, s.queries, s.head_dim);
     DG_CUDA_DISPATCH_FLOAT(io, "cuda::attention_backward", {
         k_attention_delta<scalar_t><<<(unsigned)((rows * 32 + 255) / 256), 256>>>(
-            static_cast<const scalar_t*>(out), static_cast<const scalar_t*>(dout), delta.f(), rows, s.head_dim);
+            static_cast<const scalar_t*>(out), static_cast<const scalar_t*>(dout), delta.f(), rows, s.head_dim, s.heads,
+            s.queries, lo, ldo);
     });
     CUDA_CHECK(cudaGetLastError());
     if (impl == AttentionImpl::Tiled) {

@@ -84,4 +84,30 @@ inline void gemm_strided_batched(cublasOperation_t op_a, cublasOperation_t op_b,
     }
 }
 
+// cuBLAS batched GEMM over device arrays of matrix pointers, column-major: C[i] = alpha op_a(A[i]) op_b(B[i]) +
+// beta C[i]. The matrices may sit anywhere (two strides, or a key/value head shared by several query heads);
+// dtypes as in gemm_strided_batched.
+inline void gemm_pointer_batched(cublasOperation_t op_a, cublasOperation_t op_b, int m, int n, int k, float alpha,
+                                 const void* const* A, int lda, const void* const* B, int ldb, float beta,
+                                 void* const* C, int ldc, int batch, DType compute, DType c_dtype = DType::Float32) {
+    if (c_dtype != DType::Float32 && c_dtype != compute) {
+        throw std::runtime_error("gemm_pointer_batched: the output must be Float32 or the compute dtype");
+    }
+    if (batch == 0) return;
+    cublasHandle_t handle = get_cublas_handle();
+    if (compute == DType::Float32) {
+        CUBLAS_CHECK(cublasSgemmBatched(handle, op_a, op_b, m, n, k, &alpha, reinterpret_cast<const float* const*>(A), lda,
+                                        reinterpret_cast<const float* const*>(B), ldb, &beta,
+                                        reinterpret_cast<float* const*>(C), ldc, batch));
+        return;
+    }
+    if (compute != DType::Float16 && compute != DType::BFloat16) {
+        throw std::runtime_error("gemm_pointer_batched: compute dtype must be Float32, Float16 or BFloat16");
+    }
+    cudaDataType_t type = compute == DType::Float16 ? CUDA_R_16F : CUDA_R_16BF;
+    cudaDataType_t c_type = c_dtype == DType::Float32 ? CUDA_R_32F : type;
+    CUBLAS_CHECK(cublasGemmBatchedEx(handle, op_a, op_b, m, n, k, &alpha, A, type, lda, B, type, ldb, &beta, C, c_type, ldc,
+                                     batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+
 #endif

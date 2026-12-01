@@ -939,6 +939,47 @@ static std::string chunked_loss() {
     return check_model(gpt, ids, targets);
 }
 
+// fused_attention reading [batch, time, heads, dim] memory transposed to [batch, heads, time, dim], with fewer key/value
+// heads than query heads, against contiguous inputs with the heads repeated: outputs and all three gradients
+static std::string attention_layouts() {
+    for (Device d : devices()) {
+        for (DType dtype : {DType::Float32, DType::Float16}) {
+            if (dtype == DType::Float16 && d != Device::CUDA) continue;
+            manual_seed(6);
+            const int64_t B = 2, S = 5, H = 6, Hkv = 2, D = 8;
+            auto base_q = normal({B, S, H, D}, 0.0f, 1.0f, d), base_k = normal({B, S, Hkv, D}, 0.0f, 1.0f, d),
+                 base_v = normal({B, S, Hkv, D}, 0.0f, 1.0f, d), w = normal({B, H, S, D}, 0.0f, 1.0f, d);
+            for (auto* t : {&base_q, &base_k, &base_v}) {
+                *t = (*t)->to(d, dtype);
+                (*t)->requires_grad = true;
+            }
+            std::vector<std::vector<float>> want, got;
+            for (int strided = 0; strided < 2; ++strided) {
+                for (auto* t : {&base_q, &base_k, &base_v}) (*t)->grad = nullptr;
+                AutocastGuard autocast(dtype);
+                auto q = transpose(base_q, 1, 2), k = transpose(base_k, 1, 2), v = transpose(base_v, 1, 2);
+                if (!strided) {
+                    // The reference: contiguous, every query head with its own copy of its key/value head
+                    q = contiguous(q);
+                    k = repeat_kv(contiguous(k), H / Hkv);
+                    v = repeat_kv(contiguous(v), H / Hkv);
+                }
+                auto out = fused_attention(q, k, v, nullptr, /*causal=*/true, 0.35f);
+                sum(mul(cast(out, DType::Float32), w))->backward();
+                auto& r = strided ? got : want;
+                r = {out->to_vector(), base_q->grad->to_vector(), base_k->grad->to_vector(), base_v->grad->to_vector()};
+            }
+            float tol = dtype == DType::Float32 ? 1e-5f : 2e-2f;
+            const char* names[] = {"output", "dq", "dk", "dv"};
+            for (int i = 0; i < 4; ++i) {
+                auto e = near(got[(size_t)i], want[(size_t)i], tol, tol);
+                if (!e.empty()) return std::string(names[i]) + (d == Device::CUDA ? " on CUDA" : " on the CPU") + (dtype == DType::Float16 ? " fp16: " : ": ") + e;
+            }
+        }
+    }
+    return "";
+}
+
 static std::string lora() {
     manual_seed(11);
     auto c = small_config();
@@ -1445,6 +1486,7 @@ int main(int argc, char** argv) {
     run("mars", mars_model);
     run("no_bias_linear", no_bias_linear);
     run("chunked_loss", chunked_loss);
+    run("attention_layouts", attention_layouts);
     run("lora", lora);
     run("experts", experts);
     run("prefetching", prefetching);

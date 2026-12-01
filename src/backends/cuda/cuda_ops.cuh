@@ -192,6 +192,14 @@ namespace cuda {
         int past = 0;
         const float* mask = nullptr;             // added to the scores
         int64_t mask_stride[4] = {0, 0, 0, 0};   // of batch, head, query and key; 0 where the mask repeats
+        // Grouped-query attention: k and v have kv_heads heads (0: heads), and query head h reads key/value
+        // head h / (heads / kv_heads). GEMM path only.
+        int kv_heads = 0;
+        // Element strides of batch, head and position (the head dimension is contiguous) of q and dq, k and dk,
+        // v and dv, out, and dout. All zero: contiguous [batch, heads, time, head_dim]. Other layouts, such as
+        // [batch, time, heads, head_dim] seen as [batch, heads, time, head_dim], take the GEMM path only.
+        int64_t q_strides[3] = {0, 0, 0}, k_strides[3] = {0, 0, 0}, v_strides[3] = {0, 0, 0};
+        int64_t o_strides[3] = {0, 0, 0}, do_strides[3] = {0, 0, 0};
     };
     AttentionImpl attention_impl(const AttentionShape& s);  // what attention_forward will use
     AttentionImpl attention_forward(const void* q, const void* k, const void* v, void* out, float* lse,
