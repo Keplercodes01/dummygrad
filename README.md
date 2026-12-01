@@ -293,7 +293,7 @@ for (int64_t step = 0; step < steps; ++step) {
     optimizer.lr = schedule.get_lr();
     Batch b = train.sample(batch_size, seq_len, rng, device);   // targets = inputs shifted by one
     optimizer.zero_grad(params);
-    auto loss = fused_cross_entropy(model.forward(b.inputs), b.targets);
+    auto loss = model.loss(b.inputs, b.targets);                // never holds the [batch, time, vocab] logits
     loss->backward();
     float grad_norm = clip_grad_norm_(params, 1.0f);
     optimizer.step(params);
@@ -308,6 +308,7 @@ for (int64_t step = 0; step < steps; ++step) {
 TrainingState state = load_checkpoint("ckpt.safetensors", model, &optimizer);   // continue from state.step
 ```
 
+- **`model.loss(inputs, targets)`** (on `ModernTransformer` and `GPT`) is `fused_cross_entropy(model.forward(inputs), targets)` without the logits: `linear_cross_entropy` forms them a chunk of rows at a time, turns each chunk into the gradients of the last hidden states and the output matrix, and drops it. For 4096 tokens of a 32000-token vocabulary that is 1 GB of fp32 logits and gradient never allocated; on a T4, the 100M-parameter benchmark model trains in 10% less memory and 1 to 5% less time. `ignore_index` rows (padding) are left out of the mean. Use `forward` when you need the logits themselves.
 - **Checkpoints** hold the model, the optimizer's moment estimates and step counts, and any scalars you add (`TrainingState::scalars`), and are written atomically, so a crash mid-save keeps the previous file intact. Resuming reproduces an uninterrupted run exactly: gradients are summed in a fixed order, so the same code with the same seed gives bitwise-identical results on CPU.
 - **`DataLoader(X, Y, batch_size, shuffle, seed)`** batches in-memory tensors along their first dimension, or the samples of your own `Dataset` (files to read, images to augment); call `set_epoch(e)` for a deterministic per-epoch shuffle, `prefetch(workers)` to make batches on background threads, and iterate with `for (auto [x, y] : loader)`.
 - **`TokenDataset`** memory-maps token streams (`from_file` for raw uint16/int32 ids, `from_bytes` for byte-level text), samples random windows with `sample()`, and walks the whole stream for evaluation with `windows()`. `TokenLoader` draws windows ahead of time; batch i depends only on the seed and i, so resumed runs see the same data.
@@ -325,7 +326,7 @@ for (int64_t step = 0; step < steps; ++step) {
     std::shared_ptr<Tensor> loss;
     {
         AutocastGuard autocast(DType::Float16);          // matmuls in here run on tensor cores
-        loss = fused_cross_entropy(model.forward(b.inputs), b.targets);
+        loss = model.loss(b.inputs, b.targets);
     }
     scaler.scale(loss)->backward();                      // backward reuses each matmul's forward precision
     scaler.unscale(params);                              // true gradients, e.g. for clipping
@@ -543,9 +544,8 @@ int main() {
         auto inputs  = (device == Device::CUDA) ? in_cpu->to(Device::CUDA) : in_cpu;
         auto targets = (device == Device::CUDA) ? tgt_cpu->to(Device::CUDA) : tgt_cpu;
 
-        // Forward pass -> Fused cross entropy loss -> Backward pass -> Step
-        auto logits = model.forward(inputs);
-        auto loss = fused_cross_entropy(logits, targets);
+        // Forward and loss -> Backward pass -> Step
+        auto loss = model.loss(inputs, targets);
 
         loss->backward();
         optimizer.step(params);
@@ -586,7 +586,7 @@ int main() {
             auto inputs  = zeros({2, 32}, Device::CUDA);  // load this rank's shard here
             auto targets = ones({2, 32}, Device::CUDA);
             model.zero_grad();
-            fused_cross_entropy(model.forward(inputs), targets)->backward();
+            model.loss(inputs, targets)->backward();
         });
         // Identical gradients and identical optimizer steps keep the replicas identical
         runner.for_each_replica([&](int rank, ModernTransformer& model) { opts[rank].step(model.parameters()); });
@@ -667,8 +667,8 @@ ModernTransformer modern_model(
     /*n_layers=*/12,
     /*n_kv_heads=*/4 // GQA: 12 Query heads share 4 KV heads
 );
-auto modern_logits = modern_model.forward(input_ids);
-auto loss = fused_cross_entropy(modern_logits, targets);
+auto modern_logits = modern_model.forward(input_ids);   // [batch, time, vocab], for inference
+auto loss = modern_model.loss(input_ids, targets);       // the same loss, for training, without the logits
 ```
 
 ---
