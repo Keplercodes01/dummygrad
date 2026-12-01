@@ -2157,6 +2157,8 @@ struct TransposeBackward : public Node {
     inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
     int dim0, dim1;
     TransposeBackward(int dim0, int dim1) : dim0(dim0), dim1(dim1) {}
+    // Its gradient is a view of the incoming one: a transposed incoming gradient comes back contiguous, uncopied
+    bool takes_strided_grads() const override { return true; }
 
     std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
         if (grads.empty() || !grads[0]) return {nullptr};

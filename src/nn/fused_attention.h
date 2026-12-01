@@ -162,6 +162,8 @@ struct FusedAttentionBackward : public Node {
     }
 
     void release_variables() override { q = k = v = out = lse = mask = nullptr; }
+    // The GEMM path reads the incoming gradient in its own layout (apply copies it only when it must)
+    bool takes_strided_grads() const override { return true; }
 
     // The same gradients from explicit scores (memory quadratic in the sequence length)
     std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override {
