@@ -771,6 +771,13 @@ static std::string tokenizer_splitting() {
     CHECK(expect(llama, "x = [1];\n\ny", "x| =| [|1|];\n\n|y"));
     llama.max_digits = 1;
     CHECK(expect(llama, "12", "1|2"));
+    // A Digits step first (SmolLM): numbers leave, the rules see what is between them on its own
+    Splitter digits;
+    digits.digits = Splitter::Digits::Each;
+    CHECK(expect(digits, "a 123 b", "a| |1|2|3| b"));
+    CHECK(expect(digits, "x2y  7", "x|2|y|  |7"));  // spaces at the end of a stretch stay together
+    digits.digits = Splitter::Digits::Runs;
+    CHECK(expect(digits, "a 123 b45", "a| |123| b|45"));
     return expect(gpt2, "", "");
 }
 

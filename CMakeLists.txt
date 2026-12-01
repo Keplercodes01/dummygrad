@@ -194,4 +194,8 @@ if(DUMMYGRAD_BUILD_TESTS)
     add_executable(test_models tests/test_models.cpp)
     target_link_libraries(test_models PRIVATE dummygrad_engine)
     add_test(NAME test_models COMMAND test_models)
+
+    # Against transformers on downloaded models: tests/compare_pretrained.py runs it (not a ctest)
+    add_executable(pretrained_dump tests/pretrained_dump.cpp)
+    target_link_libraries(pretrained_dump PRIVATE dummygrad_engine)
 endif()
