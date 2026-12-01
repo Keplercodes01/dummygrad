@@ -120,11 +120,14 @@ inline bool is_letter(uint32_t c) {
 // How text is cut into words before merging
 struct Splitter {
     enum class Kind { Whole, Gpt2, Llama3 };
+    // A Digits step before the rules (SmolLM, StarCoder): numbers come out first, as runs or one digit each
+    enum class Digits { Off, Runs, Each };
     Kind kind = Kind::Gpt2;
+    Digits digits = Digits::Off;
     size_t max_digits = 3;  // Llama3: numbers are cut into groups of this many
 
     std::vector<std::string> split(const std::string& text) const {
-        if (kind == Kind::Whole) return text.empty() ? std::vector<std::string>{} : std::vector<std::string>{text};
+        if (kind == Kind::Whole && digits == Digits::Off) return text.empty() ? std::vector<std::string>{} : std::vector<std::string>{text};
         std::vector<uint32_t> cp;
         std::vector<size_t> at;  // where each character starts
         for (size_t i = 0; i < text.size();) {
@@ -135,15 +138,42 @@ struct Splitter {
         }
         at.push_back(text.size());
         std::vector<std::string> out;
+        auto piece = [&](size_t i, size_t e) { out.push_back(text.substr(at[i], at[e] - at[i])); };
+        if (digits == Digits::Off) {
+            split_words(cp, piece);
+            return out;
+        }
+        // The rules see each stretch between numbers as a text of its own, as after a step of its own
         for (size_t i = 0; i < cp.size();) {
-            size_t e = kind == Kind::Gpt2 ? gpt2(cp, i) : llama3(cp, i);
-            out.push_back(text.substr(at[i], at[e] - at[i]));
+            if (is_number(cp[i])) {
+                size_t e = digits == Digits::Each ? i + 1 : run(cp, i, is_number);
+                piece(i, e);
+                i = e;
+                continue;
+            }
+            size_t e = i;
+            while (e < cp.size() && !is_number(cp[e])) ++e;
+            std::vector<uint32_t> part(cp.begin() + (std::ptrdiff_t)i, cp.begin() + (std::ptrdiff_t)e);
+            split_words(part, [&](size_t a, size_t b) { piece(i + a, i + b); });
             i = e;
         }
         return out;
     }
 
 private:
+    // Calls emit(start, end) for each word of cp by the rules
+    template <typename F>
+    void split_words(const std::vector<uint32_t>& cp, const F& emit) const {
+        if (kind == Kind::Whole) {
+            if (!cp.empty()) emit((size_t)0, cp.size());
+            return;
+        }
+        for (size_t i = 0; i < cp.size();) {
+            size_t e = kind == Kind::Gpt2 ? gpt2(cp, i) : llama3(cp, i);
+            emit(i, e);
+            i = e;
+        }
+    }
     static bool other(uint32_t c) { return !is_space(c) && !is_letter(c) && !is_number(c); }
     template <typename F>
     static size_t run(const std::vector<uint32_t>& cp, size_t i, const F& f) {
@@ -543,6 +573,8 @@ private:
                 splitter_.kind = Splitter::Kind::Llama3;
                 splitter_.max_digits = regex.find("\\p{N}{1,3}") != std::string::npos ? 3 : 1;
                 split = true;
+            } else if (type == "Digits") {
+                splitter_.digits = s->get_bool("individual_digits", false) ? Splitter::Digits::Each : Splitter::Digits::Runs;
             } else if (type == "Metaspace") {
                 metaspace_ = true;
                 const std::string scheme = s->get_string("prepend_scheme", s->get_bool("add_prefix_space", true) ? "always" : "never");

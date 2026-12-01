@@ -4,6 +4,10 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 
 ## [Unreleased]
 
+### Added
+- **Checked against Hugging Face on real models.** `tests/compare_pretrained.py` (with the `pretrained_dump` target) loads GPT-2, SmolLM-135M and Qwen2.5-0.5B and compares token ids with `tokenizers` on 20 kinds of text, logits in fp32 and fp16 with `transformers`, and 32 greedy tokens. On a T4: fp32 logits within 3.3e-6 (GPT-2) and 5.3e-6 (Qwen2.5) of the largest logit, the same most likely token at every position in fp32 and fp16, the same greedy text, and equal ids on every text but NFD-decomposed accents (NFC is not applied).
+- Tokenizers with a `Digits` pre-tokenizer step (SmolLM, StarCoder) load; they were rejected.
+
 ### Fixed
 - **Sampling:** `min_p` above 1 removed every candidate and then read an empty list (undefined behaviour). `sample_logits` now requires `min_p` and `top_p` in [0, 1], `top_k >= 0` and options that are not NaN, and throws on NaN or +inf logits instead of returning the last token (greedy decoding skipped NaN). `-inf` logits (masked tokens) are allowed and never drawn. `beam_search` throws on NaN logits, which used to reach `std::sort` with an invalid comparison.
 - **LoRA under autocast:** an adapted layer returned fp32, so attention after adapted `W_q`/`W_v` ran Q, K and V in fp32. Its output is now rounded to the autocast dtype like an unadapted layer's. The adapter is scaled at rank width, not output width. `merge_lora` on a half-precision weight (after `model.to(device, Float16)`) threw on the dtype; the merge is now formed in fp32 and rounded once.

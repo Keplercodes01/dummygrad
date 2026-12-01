@@ -82,10 +82,15 @@ def compare_model(name, build, root):
     failures = []
 
     # Token ids
-    ours = open(os.path.join(work, "ids.txt")).read().split("\n")
-    trips = open(os.path.join(work, "roundtrip.txt")).read().split()
+    ids_path = os.path.join(work, "ids.txt")
+    if "tokenizer failed" in run.stdout or not os.path.exists(ids_path):
+        failures.append("tokenizer")
+        ours, trips = None, None
+    else:
+        ours = open(ids_path).read().split("\n")
+        trips = open(os.path.join(work, "roundtrip.txt")).read().split()
     exact_ok = exact_n = 0
-    for i, (label, text, exact) in enumerate(TEXTS):
+    for i, (label, text, exact) in enumerate(TEXTS if ours is not None else []):
         theirs = tok.encode(text).ids
         mine = ours[i].split()
         same = mine == [str(t) for t in theirs]
@@ -101,7 +106,8 @@ def compare_model(name, build, root):
         if trips[i] != "1":
             print(f"  roundtrip {label}: decoding does not give the text back")
             failures.append(f"roundtrip {label}")
-    print(f"  ids: {exact_ok}/{exact_n} texts equal")
+    if ours is not None:
+        print(f"  ids: {exact_ok}/{exact_n} texts equal")
 
     # Logits
     model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.float32, attn_implementation="eager")
