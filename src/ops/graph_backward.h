@@ -85,7 +85,6 @@ inline TensorList MseBackward::apply_graph(const TensorList& g) {
 inline TensorList L1LossBackward::apply_graph(const TensorList& g) {
     return {mul(div_scalar(sign(sub(pred, target)), (float)n), reshape(g[0], {}))};
 }
-inline TensorList BoolMaskBackward::apply_graph(const TensorList& g) { return {mul(g[0], ne(m, 0.0f))}; }
 inline TensorList CausalMaskBackward::apply_graph(const TensorList& g) { return {tril(g[0])}; }
 inline TensorList SliceBackward::apply_graph(const TensorList& g) {
     int d = dim;

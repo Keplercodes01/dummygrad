@@ -10,6 +10,7 @@
 #include "optimizers.h"
 #include "layers.h"
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <limits>
@@ -533,7 +534,9 @@ class StepLR : public LRScheduler {
 public:
     int64_t step_size;
     float gamma;
-    StepLR(float base_lr, int64_t step_size, float gamma = 0.1f) : LRScheduler(base_lr), step_size(step_size), gamma(gamma) {}
+    StepLR(float base_lr, int64_t step_size, float gamma = 0.1f) : LRScheduler(base_lr), step_size(step_size), gamma(gamma) {
+        if (step_size < 1) throw std::invalid_argument("StepLR: step_size must be positive");
+    }
     float lr_at(int64_t s) const override { return base_lr * std::pow(gamma, (float)(s / step_size)); }
 };
 class MultiStepLR : public LRScheduler {
@@ -568,7 +571,9 @@ class PolynomialLR : public LRScheduler {
 public:
     int64_t total;
     float power;
-    PolynomialLR(float base_lr, int64_t total, float power = 1.0f) : LRScheduler(base_lr), total(total), power(power) {}
+    PolynomialLR(float base_lr, int64_t total, float power = 1.0f) : LRScheduler(base_lr), total(total), power(power) {
+        if (total < 1) throw std::invalid_argument("PolynomialLR: total must be positive");
+    }
     float lr_at(int64_t s) const override { return base_lr * std::pow(1.0f - (float)std::min(s, total) / (float)total, power); }
 };
 // Cosine decay restarted after T0 steps, each period T_mult times the last (SGDR)
@@ -576,7 +581,10 @@ class CosineAnnealingWarmRestarts : public LRScheduler {
 public:
     int64_t T0, T_mult;
     float min_lr;
-    CosineAnnealingWarmRestarts(float base_lr, int64_t T0, int64_t T_mult = 1, float min_lr = 0.0f) : LRScheduler(base_lr), T0(T0), T_mult(T_mult), min_lr(min_lr) {}
+    CosineAnnealingWarmRestarts(float base_lr, int64_t T0, int64_t T_mult = 1, float min_lr = 0.0f) : LRScheduler(base_lr), T0(T0), T_mult(T_mult), min_lr(min_lr) {
+        // A period of 0 would never end
+        if (T0 < 1 || T_mult < 1) throw std::invalid_argument("CosineAnnealingWarmRestarts: T0 and T_mult must be positive");
+    }
     float lr_at(int64_t s) const override {
         int64_t period = T0;
         while (s >= period) {
@@ -592,7 +600,9 @@ public:
     int64_t total;
     float pct_start, div_factor, final_div_factor;
     OneCycleLR(float max_lr, int64_t total, float pct_start = 0.3f, float div_factor = 25.0f, float final_div_factor = 1e4f)
-        : LRScheduler(max_lr), total(total), pct_start(pct_start), div_factor(div_factor), final_div_factor(final_div_factor) {}
+        : LRScheduler(max_lr), total(total), pct_start(pct_start), div_factor(div_factor), final_div_factor(final_div_factor) {
+        if (total < 1 || !(pct_start >= 0.0f && pct_start <= 1.0f)) throw std::invalid_argument("OneCycleLR: total must be positive and pct_start in [0, 1]");
+    }
     float lr_at(int64_t s) const override {
         float start = base_lr / div_factor, end = start / final_div_factor;
         float peak = pct_start * (float)total - 1.0f, last = (float)total - 1.0f;
@@ -606,7 +616,9 @@ class CyclicLR : public LRScheduler {
 public:
     float max_lr, gamma;
     int64_t up, down;
-    CyclicLR(float base_lr, float max_lr, int64_t up = 2000, int64_t down = 2000, float gamma = 1.0f) : LRScheduler(base_lr), max_lr(max_lr), gamma(gamma), up(up), down(down) {}
+    CyclicLR(float base_lr, float max_lr, int64_t up = 2000, int64_t down = 2000, float gamma = 1.0f) : LRScheduler(base_lr), max_lr(max_lr), gamma(gamma), up(up), down(down) {
+        if (up < 1 || down < 1) throw std::invalid_argument("CyclicLR: up and down must be positive");
+    }
     float lr_at(int64_t s) const override {
         int64_t phase = s % (up + down);
         float t = phase < up ? (float)phase / (float)up : 1.0f - (float)(phase - up) / (float)down;
@@ -621,6 +633,7 @@ public:
     SequentialLR(std::vector<std::shared_ptr<LRScheduler>> schedules, std::vector<int64_t> milestones)
         : LRScheduler(schedules.at(0)->base_lr), schedules(std::move(schedules)), milestones(std::move(milestones)) {
         if (this->milestones.size() + 1 != this->schedules.size()) throw std::invalid_argument("SequentialLR: one milestone between each pair of schedules");
+        if (!std::is_sorted(this->milestones.begin(), this->milestones.end())) throw std::invalid_argument("SequentialLR: milestones must increase");
     }
     float lr_at(int64_t s) const override {
         size_t i = 0;

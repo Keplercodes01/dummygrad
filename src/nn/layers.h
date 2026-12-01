@@ -63,7 +63,10 @@ inline void kaiming_normal_(const std::shared_ptr<Tensor>& t, float slope = 0.0f
     auto f = fans(*t);
     normal_(t, 0.0f, std::sqrt(2.0f / (1.0f + slope * slope)) / std::sqrt((float)(fan_out ? f.second : f.first)));
 }
-inline void eye_(const std::shared_ptr<Tensor>& t) { set_values(t, eye(t->shape[0], t->shape[1])); }
+inline void eye_(const std::shared_ptr<Tensor>& t) {
+    if (t->ndim() != 2) throw std::invalid_argument("init::eye_: the tensor must be 2-D");
+    set_values(t, eye(t->shape[0], t->shape[1]));
+}
 
 }  // namespace init
 

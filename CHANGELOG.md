@@ -5,6 +5,8 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 ## [Unreleased]
 
 ### Added
+- `StudentT.variance()` and `.entropy()`, `OneHotCategorical.variance()` (they threw "not available").
+- Tests for what no test reached: Cauchy, StudentT, Chi2 and OneHotCategorical against closed forms, sample moments and Monte Carlo entropy; ConstantLR, LambdaLR, PolynomialLR; SelfAttention against attention written out; MARS (learning and rollout); every mask's values; `sinusoidal_positions`, `clip_grad_value_`, `l1loss`/`mae`, `init::eye_`/`ones_`/`uniform_`; `MappedFile` and `io::SafeTensorsFile` on good, empty, truncated and lying files.
 - **Sanitizers in CI.** The three CPU suites run under AddressSanitizer with LeakSanitizer and UndefinedBehaviorSanitizer, and under ThreadSanitizer with 4 threads (clang, no BLAS, so that every kernel is instrumented). On the first run they found one bug (below): no memory errors, no leaks, no data races.
 
 ### Fixed
@@ -12,6 +14,9 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 - **LoRA under autocast:** an adapted layer returned fp32, so attention after adapted `W_q`/`W_v` ran Q, K and V in fp32. Its output is now rounded to the autocast dtype like an unadapted layer's. The adapter is scaled at rank width, not output width. `merge_lora` on a half-precision weight (after `model.to(device, Float16)`) threw on the dtype; the merge is now formed in fp32 and rounded once.
 - **Tokenizer:** a `post_processor` naming a token missing from the vocabulary put id -1 at the start of every encoding; it now throws when the file is read, and reads the template's `special_tokens` ids when given. Finding special tokens searched the rest of the text again after every match (quadratic in the number of matches); each token's search now moves forward once. Repeated words are merged once per `encode` call (a bounded word cache).
 - The vectorized CPU `exp` converted NaN to an integer (undefined behaviour; on x86 the result happened to be NaN anyway). Found by UBSan.
+- **Masks past 2^31 elements:** `sliding_window_mask`, `prefix_causal_mask`, `bool_mask`, `alibi_bias`, `create_padding_mask` and `document_causal_mask` computed positions in 32-bit `int` on the host (overflowing, for example, at batch 8, 32 heads and 4096 tokens: undefined behaviour and out-of-bounds writes). They are now built from device ops with 64-bit sizes (`arange`, comparisons, `where`), stay on the GPU, and are differentiable to any order; the mask-specific CUDA and Metal kernels and backward nodes are gone. Values are unchanged (masked scores -1e9).
+- **Schedules that never ended or divided by zero:** `CosineAnnealingWarmRestarts` with `T0` or `T_mult` 0 looped forever; `StepLR` with `step_size` 0 divided by zero (undefined); `PolynomialLR` with `total` 0 gave NaN; `CyclicLR` with zero-length phases divided by zero; `OneCycleLR` accepted `total` 0. They throw now, as does `SequentialLR` with decreasing milestones.
+- `init::eye_` read past a 1-D tensor's shape; it throws for anything but 2-D.
 - **Positions as floats:** `nonzero`, `masked_select`, `unique`, `searchsorted`, `bincount`, `randperm` and `multinomial` throw past 2^24, where float32 positions and counts round, instead of returning rounded positions. `unique` treats NaN as one value, the largest (its sort used an invalid comparison); `bincount` rejects NaN and values past 2^24 (the cast was undefined).
 
 ## [0.9.0] - 2026-11-25
