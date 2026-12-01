@@ -52,84 +52,6 @@ public:
     }
 };
 
-// GQA: each of the kv heads serves `group` consecutive query heads (query head h reads kv head
-// h / group). [B, kv, S, D] -> [B, kv * group, S, D]; the gradient sums each group back.
-struct RepeatKVBackward : public Node {
-    std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        return {reshape(sum(reshape(grads[0], {batch, kv_heads, group, head_elems}), 2, false), in_shape)};
-    }
-
-    int64_t batch, kv_heads, group, head_elems;
-    std::vector<int64_t> in_shape;
-
-    RepeatKVBackward(int64_t batch, int64_t kv_heads, int64_t group, int64_t head_elems, std::vector<int64_t> in_shape)
-        : batch(batch), kv_heads(kv_heads), group(group), head_elems(head_elems), in_shape(std::move(in_shape)) {}
-
-    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        if (grads.empty() || !grads[0]) return {nullptr};
-        auto g = grads[0];
-        Device dev = g->device;
-        auto gin = std::make_shared<Tensor>(in_shape, dev, g->dtype, false);
-#ifdef USE_CUDA
-        if (dev == Device::CUDA) {
-            cuda::repeat_kv_backward(g->data_ptr<void>(), gin->data_ptr<void>(), batch, kv_heads, group, head_elems, g->dtype);
-            return {gin};
-        }
-#endif
-        auto gh = (dev == Device::CPU) ? g : g->cpu();
-        auto oh = (dev == Device::CPU) ? gin : std::make_shared<Tensor>(in_shape, Device::CPU, g->dtype, false);
-        const float* gp = gh->data_ptr<float>();
-        float* op = oh->data_ptr<float>();
-        const int64_t copies = group, elems = head_elems;
-        parallel_for(0, batch * kv_heads, std::max<int64_t>(1, 32768 / std::max<int64_t>(1, copies * elems)), [=](int64_t begin, int64_t end) {
-            for (int64_t h = begin; h < end; ++h) {
-                float* dst = op + h * elems;
-                std::fill(dst, dst + elems, 0.0f);
-                for (int64_t r = 0; r < copies; ++r) {
-                    const float* src = gp + (h * copies + r) * elems;
-                    for (int64_t e = 0; e < elems; ++e) dst[e] += src[e];
-                }
-            }
-        });
-        return {(dev == Device::CPU) ? oh : oh->to(dev)};
-    }
-};
-
-inline std::shared_ptr<Tensor> repeat_kv(const std::shared_ptr<Tensor>& x_in, int64_t group) {
-    DG_PROFILE_OP("repeat_kv");
-    if (group == 1) return x_in;
-    auto x = contiguous(native_input(x_in));
-    if (x->ndim() != 4) throw std::invalid_argument("repeat_kv: expected [batch, kv_heads, seq, head_dim]");
-    int64_t batch = x->shape[0], kv_heads = x->shape[1], head_elems = x->shape[2] * x->shape[3];
-    std::vector<int64_t> out_shape{batch, kv_heads * group, x->shape[2], x->shape[3]};
-    Device dev = x->device;
-    auto out = std::make_shared<Tensor>(out_shape, dev, x->dtype, false);
-#ifdef USE_CUDA
-    if (dev == Device::CUDA) {
-        cuda::repeat_kv_forward(x->data_ptr<void>(), out->data_ptr<void>(), batch, kv_heads, group, head_elems, x->dtype);
-    } else
-#endif
-    {
-        auto xh = (dev == Device::CPU) ? x : x->cpu();
-        auto oh = (dev == Device::CPU) ? out : std::make_shared<Tensor>(out_shape, Device::CPU, x->dtype, false);
-        const float* xp = xh->data_ptr<float>();
-        float* op = oh->data_ptr<float>();
-        parallel_for(0, batch * kv_heads * group, std::max<int64_t>(1, 65536 / std::max<int64_t>(1, head_elems)), [=](int64_t begin, int64_t end) {
-            for (int64_t h = begin; h < end; ++h) {
-                const float* src = xp + (h / group) * head_elems;
-                std::copy(src, src + head_elems, op + h * head_elems);
-            }
-        });
-        if (dev != Device::CPU) out = oh->to(dev);
-    }
-    out->requires_grad = needs_grad(x);
-    if (needs_grad(x)) {
-        auto grad_fn = std::make_shared<RepeatKVBackward>(batch, kv_heads, group, head_elems, x->shape);
-        grad_fn->add_next_edge(get_grad_edge(x).function);
-        out->grad_fn = grad_fn;
-    }
-    return out;
-}
 
 
 // Multi-Head Self-Attention (Supports MHA, GQA, and MQA)
@@ -239,19 +161,14 @@ public:
             }
         }
 
-        // Grouped Query Attention (GQA): each kv head serves a group of query heads
-        if (n_kv_heads < n_heads) {
-            int64_t group = n_heads / n_kv_heads;
-            K_split = repeat_kv(K_split, group);
-            V_split = repeat_kv(V_split, group);
-        }
+        // Grouped-query attention: with fewer kv heads, fused_attention lets each serve its group of query heads
+        // without copying it
 
         // Scaled dot product
         float scale = 1.0f / std::sqrt(static_cast<float>(d_k));
 
-        auto attn_out = fused_attention(Q_split, K_split, V_split, mask, causal && !mask, scale, past);  // [B, n_heads, S, d_k]
-
-        // Transpose back to [B, S, n_heads, d_k] -> Reshape to [B, S, n_heads * d_k]
+        // [B, n_heads, S, d_k]; on a GPU laid out as [B, S, n_heads, d_k], like Q, so the merge below is a view
+        auto attn_out = fused_attention(Q_split, K_split, V_split, mask, causal && !mask, scale, past);
         auto merged = reshape(transpose(attn_out, 1, 2), {B, S, n_heads * d_k});
 
         // Final output projection

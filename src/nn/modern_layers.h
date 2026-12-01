@@ -90,13 +90,15 @@ struct RMSNormBackward : public Node {
         if (dev == Device::CUDA) {
             if (need_x) gx = std::make_shared<Tensor>(x->shape, dev, x->dtype, false);
             if (need_g) gg = std::make_shared<Tensor>(gamma->shape, dev, gamma->dtype, false);
-            cuda::rmsnorm_backward(g->data_ptr<float>(), x->data_ptr<float>(), gamma->data_ptr<float>(), inv_rms->data_ptr<float>(),
+            // The gradient comes in the output's dtype: half precision when the forward wrote it (autocast)
+            auto gc = contiguous(g);
+            cuda::rmsnorm_backward(gc->data_ptr<void>(), gc->dtype, x->data_ptr<float>(), gamma->data_ptr<float>(), inv_rms->data_ptr<float>(),
                                    gx ? gx->data_ptr<float>() : nullptr, gg ? gg->data_ptr<float>() : nullptr, rows, cols);
             return {gx, gg};
         }
 #endif
         auto host = [](const std::shared_ptr<Tensor>& t) { return t->device == Device::CPU ? t : t->cpu(); };
-        auto gh = host(g), xh = host(x), gmh = host(gamma), ih = host(inv_rms);
+        auto gh = host(float32_input(g)), xh = host(x), gmh = host(gamma), ih = host(inv_rms);
         if (need_x) gx = std::make_shared<Tensor>(x->shape, Device::CPU, x->dtype, false);
         if (need_g) gg = std::make_shared<Tensor>(gamma->shape, Device::CPU, gamma->dtype, false);
         rmsnorm_detail::backward_host(gh->data_ptr<float>(), xh->data_ptr<float>(), gmh->data_ptr<float>(), ih->data_ptr<float>(),
@@ -144,12 +146,15 @@ public:
         if (gamma->device != x->device) throw std::runtime_error("RMSNorm: input and gamma are on different devices");
         int64_t rows = x->size() / cols;
         Device dev = x->device;
-        auto out = std::make_shared<Tensor>(x->shape, dev, x->dtype, false);
+        // On a GPU under autocast the output is written in its dtype: the GEMMs after it read it as it is, and the
+        // gradients they return, and their sum, stay in half precision
+        DType od = dev == Device::CUDA ? autocast_dtype() : x->dtype;
+        auto out = std::make_shared<Tensor>(x->shape, dev, od, false);
         auto inv_rms = std::make_shared<Tensor>(std::vector<int64_t>{rows}, dev, x->dtype, false);
 
 #ifdef USE_CUDA
         if (dev == Device::CUDA) {
-            cuda::rmsnorm_forward(x->data_ptr<float>(), gamma->data_ptr<float>(), out->data_ptr<float>(),
+            cuda::rmsnorm_forward(x->data_ptr<float>(), gamma->data_ptr<float>(), out->data_ptr<void>(), out->dtype,
                                   inv_rms->data_ptr<float>(), rows, cols, eps);
         } else
 #endif
@@ -387,13 +392,8 @@ public:
           w_down(hidden_features > 0 ? hidden_features : static_cast<int>(8.0f * in_features / 3.0f), in_features, 0.0f, bias) {}
 
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) {
-        // 1. Gate projection with SiLU activation
-        auto gate = silu(w_gate.forward_autocast(x));
-        // 2. Up projection
-        auto up = w_up.forward_autocast(x);
-        // 3. Element-wise gated modulation
-        auto h = cast_n_mul(gate, up);
-        // 4. Down projection back to in_features
+        // silu(x W_gate) * (x W_up), one kernel on a GPU, then back down to in_features
+        auto h = silu_mul(w_gate.forward_autocast(x), w_up.forward_autocast(x));
         return w_down.forward(h);
     }
 
