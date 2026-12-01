@@ -143,3 +143,26 @@ inline TensorList CudaMatmulBackward::apply_graph(const TensorList& g) {
     return out;
 }
 #endif
+
+inline std::vector<std::shared_ptr<Tensor>> SiluMulBackward::apply(const std::vector<std::shared_ptr<Tensor>>& grads) {
+    if (grads.empty() || !grads[0] || !g || !u) return {nullptr, nullptr};
+#ifdef USE_CUDA
+    auto dout = contiguous(grads[0]->to(g->dtype));
+    auto want = [&](size_t i) { return i < next_edges.size() && next_edges[i].function != nullptr; };
+    auto dg = want(0) ? std::make_shared<Tensor>(g->shape, g->device, g->dtype, false) : nullptr;
+    auto du = want(1) ? std::make_shared<Tensor>(u->shape, u->device, u->dtype, false) : nullptr;
+    cuda::silu_mul_backward(dout->data_ptr<void>(), g->data_ptr<void>(), u->data_ptr<void>(), dg ? dg->data_ptr<void>() : nullptr,
+                            du ? du->data_ptr<void>() : nullptr, g->size(), g->dtype);
+    return {dg, du};
+#else
+    return apply_graph(grads);
+#endif
+}
+// d silu(x) = s (1 + x (1 - s)) with s = sigmoid(x)
+inline std::vector<std::shared_ptr<Tensor>> SiluMulBackward::apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) {
+    auto gv = graph_input(*this, 0, float32_input(g)), uv = graph_input(*this, 1, float32_input(u));
+    auto d = float32_input(grads[0]);
+    auto s = sigmoid(gv);
+    auto dsilu = mul(s, add_scalar(mul(gv, rsub_scalar(1.0f, s)), 1.0f));
+    return {mul(mul(d, uv), dsilu), mul(d, mul(gv, s))};
+}

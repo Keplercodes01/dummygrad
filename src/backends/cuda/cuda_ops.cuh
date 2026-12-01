@@ -67,6 +67,9 @@ namespace cuda {
     // Product of two tensors of one shape, and both its gradients in one pass (a null one is skipped)
     void mul(const void* x, const void* y, void* out, int64_t n, DType dtype);
     void mul_backward(const void* g, const void* x, const void* y, void* gx, void* gy, int64_t n, DType dtype);
+    // silu(g) * u (SwiGLU) and its two gradients, each in one pass; a null gradient is skipped
+    void silu_mul(const void* g, const void* u, void* out, int64_t n, DType dtype);
+    void silu_mul_backward(const void* dout, const void* g, const void* u, void* dg, void* du, int64_t n, DType dtype);
 
     void sigmoid_forward(const float* in, float* out, int64_t size);
     void sigmoid_backward(const float* out, const float* grad_out, float* grad_in, int64_t size);

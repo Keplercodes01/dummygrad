@@ -131,6 +131,25 @@ __global__ void k_silu_backward(const T* in, const T* grad_out, T* grad_in, int6
     }
 }
 
+// SwiGLU's gate: silu(g) * u in one pass, and both its gradients in one pass (a null output is skipped)
+template <typename T>
+__global__ void k_silu_mul(const T* g, const T* u, T* out, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        float x = to_float(g[i]);
+        out[i] = from_float<T>(x / (1.0f + expf(-x)) * to_float(u[i]));
+    }
+}
+
+template <typename T>
+__global__ void k_silu_mul_backward(const T* dout, const T* g, const T* u, T* dg, T* du, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        float x = to_float(g[i]), d = to_float(dout[i]);
+        float s = 1.0f / (1.0f + expf(-x));
+        if (dg) dg[i] = from_float<T>(d * to_float(u[i]) * s * (1.0f + x * (1.0f - s)));
+        if (du) du[i] = from_float<T>(d * x * s);
+    }
+}
+
 __global__ void k_leaky_relu_forward(const float* in, float* out, int64_t size, float negative_slope) {
     int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < size) {
@@ -613,6 +632,24 @@ void mul(const void* x, const void* y, void* out, int64_t n, DType dtype) {
     if (n == 0) return;
     DG_CUDA_DISPATCH_FLOAT(dtype, "cuda::mul", {
         k_mul<scalar_t><<<mul_grid(n), 256>>>(static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), static_cast<scalar_t*>(out), n);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void silu_mul(const void* g, const void* u, void* out, int64_t n, DType dtype) {
+    if (n == 0) return;
+    DG_CUDA_DISPATCH_FLOAT(dtype, "cuda::silu_mul", {
+        k_silu_mul<scalar_t><<<mul_grid(n), 256>>>(static_cast<const scalar_t*>(g), static_cast<const scalar_t*>(u), static_cast<scalar_t*>(out), n);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void silu_mul_backward(const void* dout, const void* g, const void* u, void* dg, void* du, int64_t n, DType dtype) {
+    if (n == 0) return;
+    DG_CUDA_DISPATCH_FLOAT(dtype, "cuda::silu_mul_backward", {
+        k_silu_mul_backward<scalar_t><<<mul_grid(n), 256>>>(static_cast<const scalar_t*>(dout), static_cast<const scalar_t*>(g),
+                                                            static_cast<const scalar_t*>(u), static_cast<scalar_t*>(dg),
+                                                            static_cast<scalar_t*>(du), n);
     });
     CUDA_CHECK(cudaGetLastError());
 }
