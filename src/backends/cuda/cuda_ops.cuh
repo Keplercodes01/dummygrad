@@ -106,8 +106,11 @@ namespace cuda {
     void scalar_backward(int op, const float* grad, const float* a, float s, float* ga, int64_t n);
 
     // RMSNorm over rows of `cols` elements; gx or ggamma may be null to skip that gradient
-    void rmsnorm_forward(const float* x, const float* gamma, float* out, float* inv_rms, int64_t rows, int64_t cols, float eps);
-    void rmsnorm_backward(const float* grad, const float* x, const float* gamma, const float* inv_rms,
+    // The output is out_dtype (Float32, or Float16/BFloat16 for the GEMMs after it under autocast), and the
+    // incoming gradient grad_dtype; x, gamma and the gradients written are Float32.
+    void rmsnorm_forward(const float* x, const float* gamma, void* out, DType out_dtype, float* inv_rms, int64_t rows,
+                         int64_t cols, float eps);
+    void rmsnorm_backward(const void* grad, DType grad_dtype, const float* x, const float* gamma, const float* inv_rms,
                           float* gx, float* ggamma, int64_t rows, int64_t cols);
 
     // LayerNorm over rows of `cols` elements, saving each row's mean and inverse std for backward.
