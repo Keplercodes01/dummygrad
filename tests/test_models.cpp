@@ -881,6 +881,64 @@ static std::string tokenizer_files() {
 // Adapters and experts
 // ---------------------------------------------------------------------------------------------
 
+// linear_cross_entropy and model.loss against the full logits: same loss and gradients, in chunks of any size
+static std::string chunked_loss() {
+    for (Device d : devices()) {
+        manual_seed(3);
+        auto h = normal({2, 7, 5}, 0.0f, 1.0f, d), w = normal({11, 5}, 0.0f, 0.5f, d);
+        h->requires_grad = w->requires_grad = true;
+        auto t = tensor({1, 0, 10, -100, 3, 3, 7, 2, 9, -100, 0, 5, 6, 1}, {2, 7}, d);
+        auto full = fused_cross_entropy(matmul_nt(h, w), t);
+        full->backward();
+        auto dh = h->grad->detach(), dw = w->grad->detach();
+        for (int64_t chunk : {0, 1, 3, 14, 100}) {
+            h->grad = w->grad = nullptr;
+            auto l = linear_cross_entropy(h, w, t, -100, chunk);
+            CHECK(near(l, full, 1e-5f));
+            mul_scalar(l, 3.0f)->backward();  // the incoming gradient scales both
+            CHECK(near(h->grad, mul_scalar(dh, 3.0f), 1e-5f));
+            CHECK(near(w->grad, mul_scalar(dw, 3.0f), 1e-5f));
+        }
+        // Without gradients it only computes the loss; with them it cannot be differentiated twice
+        {
+            NoGradGuard no_grad;
+            auto l = linear_cross_entropy(h, w, t);
+            if (l->requires_grad) return "linear_cross_entropy recorded a graph under NoGradGuard";
+            CHECK(near(l, full, 1e-5f));
+        }
+        auto again = linear_cross_entropy(h, w, t);
+        CHECK(expect_throw([&] { autograd::grad({again}, {h}, {}, true, true); }, "a second derivative"));
+        // Only ignored rows: a loss of 0, not NaN
+        CHECK(near(linear_cross_entropy(h, w, full_like(t, -100.0f)), {0.0f}, 0.0f));
+        CHECK(expect_throw([&] { linear_cross_entropy(h, normal({11, 4}, 0.0f, 1.0f, d), t); }, "a weight of another width"));
+    }
+    // The models' loss() equals the loss of their logits, parameter by parameter
+    auto check_model = [](auto& model, const TensorPtr& ids, const TensorPtr& targets) -> std::string {
+        model.zero_grad();
+        fused_cross_entropy(model.forward(ids), targets)->backward();
+        std::vector<std::vector<float>> want;
+        for (auto& p : model.parameters()) want.push_back(p->grad ? p->grad->to_vector() : std::vector<float>{});
+        auto full = fused_cross_entropy(model.forward(ids), targets)->item();
+        model.zero_grad();
+        auto l = model.loss(ids, targets);
+        if (std::fabs(l->item() - full) > 1e-5f) return "loss " + std::to_string(l->item()) + ", full logits give " + std::to_string(full);
+        l->backward();
+        size_t i = 0;
+        for (auto& p : model.parameters()) {
+            if (want[i].empty() != !p->grad) return "a parameter's gradient appeared or vanished";
+            if (p->grad) CHECK(near(p->grad, want[i], 1e-5f, 1e-4f));
+            ++i;
+        }
+        return "";
+    };
+    manual_seed(4);
+    ModernTransformer modern(small_config());
+    auto ids = id_tensor({1, 2, 3, 4, 5, 6}, {2, 3}), targets = id_tensor({2, 3, 4, 5, 6, 7}, {2, 3});
+    CHECK(check_model(modern, ids, targets));
+    GPT gpt(13, 8, 8, 2, 1);
+    return check_model(gpt, ids, targets);
+}
+
 static std::string lora() {
     manual_seed(11);
     auto c = small_config();
@@ -1386,6 +1444,7 @@ int main(int argc, char** argv) {
     run("attention_and_files", attention_and_files);
     run("mars", mars_model);
     run("no_bias_linear", no_bias_linear);
+    run("chunked_loss", chunked_loss);
     run("lora", lora);
     run("experts", experts);
     run("prefetching", prefetching);

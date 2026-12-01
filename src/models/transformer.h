@@ -106,9 +106,24 @@ public:
         }
     }
 
+    // Logits [batch, time, vocab]. For training, loss() gives the same loss without the logits.
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& input_ids,
                                     const std::shared_ptr<Tensor>& pos_ids = nullptr,
                                     const std::shared_ptr<Tensor>& mask = nullptr) {
+        // Weight tying: the output layer is the token embedding, read transposed in place
+        return matmul_nt(hidden_states(input_ids, pos_ids, mask), token_emb.weight);
+    }
+
+    // Mean next-token cross entropy without the [batch, time, vocab] logits (see linear_cross_entropy)
+    std::shared_ptr<Tensor> loss(const std::shared_ptr<Tensor>& input_ids, const std::shared_ptr<Tensor>& targets,
+                                 int ignore_index = -100) {
+        return linear_cross_entropy(hidden_states(input_ids), token_emb.weight, targets, ignore_index);
+    }
+
+    // The final normalized states [batch, time, d_model], before the output layer
+    std::shared_ptr<Tensor> hidden_states(const std::shared_ptr<Tensor>& input_ids,
+                                          const std::shared_ptr<Tensor>& pos_ids = nullptr,
+                                          const std::shared_ptr<Tensor>& mask = nullptr) {
         if (!input_ids) throw std::invalid_argument("GPT::forward: input_ids is null");
 
         // Token + Positional Embeddings
@@ -134,12 +149,7 @@ public:
             x = block->forward(x, mask);
         }
 
-        // Final LayerNorm 
-        auto x_norm = ln_f.forward(x);
-        
-        // GPT-2 Training Improvement: Weight Tying
-        // The output projection shares weights with the token embedding: x_norm @ weight^T, read in place
-        return matmul_nt(x_norm, token_emb.weight);
+        return ln_f.forward(x);
     }
 
     // Logits of new tokens [batch, time] that follow the ones in the caches (one cache per block; an empty
@@ -314,24 +324,29 @@ public:
         }
     }
 
+    // Logits [batch, time, vocab]. For training, loss() gives the same loss without the logits.
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& input_ids,
                                     const std::shared_ptr<Tensor>& mask = nullptr,
                                     int start_pos = 0) {
+        // Tied LM head: the final states @ embedding^T, without materializing the transpose
+        return matmul_nt(hidden_states(input_ids, mask, start_pos), output_matrix());
+    }
+
+    // The final normalized states [batch, time, d_model], before the output layer
+    std::shared_ptr<Tensor> hidden_states(const std::shared_ptr<Tensor>& input_ids, const std::shared_ptr<Tensor>& mask = nullptr,
+                                          int start_pos = 0) {
         if (!input_ids) throw std::invalid_argument("ModernTransformer::forward: input_ids is null");
-
-        // Token Embeddings (No learned positional embeddings needed with RoPE)
+        // No learned positions: RoPE rotates queries and keys inside each block
         auto x = token_emb.forward(input_ids);
+        for (auto& block : blocks) x = block->forward(x, mask, cos_freqs, sin_freqs, start_pos);
+        return rms_f.forward(x);
+    }
 
-        // Pass through ModernTransformer blocks with Rotary Embeddings
-        for (auto& block : blocks) {
-            x = block->forward(x, mask, cos_freqs, sin_freqs, start_pos);
-        }
-
-        // Final RMSNorm
-        auto x_norm = rms_f.forward(x);
-
-        // Tied LM head: x_norm @ embedding^T, without materializing the transpose
-        return matmul_nt(x_norm, output_matrix());
+    // Mean next-token cross entropy, the same as fused_cross_entropy(forward(input_ids), targets) but without
+    // the [batch, time, vocab] logits (see linear_cross_entropy): the training loss to use
+    std::shared_ptr<Tensor> loss(const std::shared_ptr<Tensor>& input_ids, const std::shared_ptr<Tensor>& targets,
+                                 int ignore_index = -100, const std::shared_ptr<Tensor>& mask = nullptr) {
+        return linear_cross_entropy(hidden_states(input_ids, mask), output_matrix(), targets, ignore_index);
     }
 
     // Logits of new tokens [batch, time] that follow the ones in the caches (one cache per block; an empty

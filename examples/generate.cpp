@@ -64,7 +64,7 @@ static int demo() {
     for (int step = 0; step < 60; ++step) {
         Batch b = loader.next();
         opt.zero_grad(params);
-        auto loss = fused_cross_entropy(model.forward(b.inputs), b.targets);
+        auto loss = model.loss(b.inputs, b.targets);
         loss->backward();
         opt.step(params);
         loss_value = loss->item();

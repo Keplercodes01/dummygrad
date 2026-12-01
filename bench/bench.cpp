@@ -11,6 +11,7 @@
 //   ./dg_bench small            one configuration (tiny, small, medium, large)
 //   ./dg_bench --profile        also print the most expensive forward and backward ops per configuration
 //   ./dg_bench --fp16           matmuls and attention on fp16 tensor cores (AutocastGuard + GradScaler)
+//   ./dg_bench --full-logits    the loss from the full logits (forward + fused_cross_entropy), not model.loss
 //   ./dg_bench --bf16           matmuls and attention on bf16 tensor cores (Ampere or newer)
 //   ./dg_bench --worker-threads run backward on the engine's worker pool (the GPU default is the calling thread)
 //   ./dg_bench --seconds 5      time each configuration for at least 5 seconds (default 2)
@@ -63,7 +64,7 @@ static double now_ms() {
 
 int main(int argc, char** argv) {
     std::string only;
-    bool profile = false;
+    bool profile = false, full_logits = false;
     double min_seconds = 2.0;
     std::string json_path;
     DType compute = DType::Float32;
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
         else if (arg == "--seconds" && i + 1 < argc) min_seconds = std::stod(argv[++i]);
         else if (arg == "--json" && i + 1 < argc) json_path = argv[++i];
         else if (arg == "--fp16") compute = DType::Float16;
+        else if (arg == "--full-logits") full_logits = true;
         else if (arg == "--bf16") compute = DType::BFloat16;
         else if (arg == "--worker-threads") set_backward_execution(BackwardExecution::ThreadPool);
         else only = arg;
@@ -140,7 +142,8 @@ int main(int argc, char** argv) {
         auto inputs = make(in), targets = make(tg);
         auto forward_loss = [&] {
             AutocastGuard autocast(compute);
-            return fused_cross_entropy(model.forward(inputs), targets);
+            // model.loss never holds the [batch, time, vocab] logits; --full-logits times the old way
+            return full_logits ? fused_cross_entropy(model.forward(inputs), targets) : model.loss(inputs, targets);
         };
 
         std::vector<double> t_fwd, t_bwd, t_opt, t_step;
