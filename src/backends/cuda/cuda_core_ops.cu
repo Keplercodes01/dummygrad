@@ -267,7 +267,9 @@ __global__ void k_scalar_backward(int op, const float* grad, const float* a, flo
 // RMSNorm over rows of length cols: out = x * inv_rms * gamma, inv_rms = 1 / sqrt(mean(x^2) + eps)
 // ---------------------------------------------------------------------------------------------
 
-__global__ void k_rmsnorm_forward(const float* x, const float* gamma, float* out, float* inv_rms, int64_t cols, float eps) {
+// out in fp32, or in half precision for the GEMMs that read it under autocast (rounded once, here)
+template <typename O>
+__global__ void k_rmsnorm_forward(const float* x, const float* gamma, O* out, float* inv_rms, int64_t cols, float eps) {
     int64_t row = blockIdx.x;
     const float* xr = x + row * cols;
     float sq = 0.0f;
@@ -280,17 +282,18 @@ __global__ void k_rmsnorm_forward(const float* x, const float* gamma, float* out
     }
     __syncthreads();
     float irms = s_irms;
-    for (int64_t j = threadIdx.x; j < cols; j += blockDim.x) out[row * cols + j] = xr[j] * irms * gamma[j];
+    for (int64_t j = threadIdx.x; j < cols; j += blockDim.x) out[row * cols + j] = from_float<O>(xr[j] * irms * gamma[j]);
 }
 
-// dx = irms * (u - x * irms^2 * mean(u * x)),  u = grad * gamma
-__global__ void k_rmsnorm_backward_x(const float* grad, const float* x, const float* gamma, const float* inv_rms,
+// dx = irms * (u - x * irms^2 * mean(u * x)),  u = grad * gamma; grad in the output's dtype
+template <typename G>
+__global__ void k_rmsnorm_backward_x(const G* grad, const float* x, const float* gamma, const float* inv_rms,
                                      float* gx, int64_t cols) {
     int64_t row = blockIdx.x;
     const float* xr = x + row * cols;
-    const float* gr = grad + row * cols;
+    const G* gr = grad + row * cols;
     float dot = 0.0f;
-    for (int64_t j = threadIdx.x; j < cols; j += blockDim.x) dot += gr[j] * gamma[j] * xr[j];
+    for (int64_t j = threadIdx.x; j < cols; j += blockDim.x) dot += to_float(gr[j]) * gamma[j] * xr[j];
     float total = block_reduce_sum(dot);
     __shared__ float s_factor;
     float irms = inv_rms[row];
@@ -298,13 +301,14 @@ __global__ void k_rmsnorm_backward_x(const float* grad, const float* x, const fl
     __syncthreads();
     float factor = s_factor;
     for (int64_t j = threadIdx.x; j < cols; j += blockDim.x) {
-        gx[row * cols + j] = irms * (gr[j] * gamma[j] - xr[j] * factor);
+        gx[row * cols + j] = irms * (to_float(gr[j]) * gamma[j] - xr[j] * factor);
     }
 }
 
 // dgamma[j] = sum over rows of grad * x * inv_rms
+template <typename G>
 struct RMSNormGradGamma {
-    const float* grad;
+    const G* grad;
     const float* x;
     const float* inv_rms;
     int64_t cols;
@@ -312,7 +316,7 @@ struct RMSNormGradGamma {
     __device__ Ctx context(int64_t t) const { return Ctx{t}; }
     __device__ float operator()(const Ctx& ctx, int64_t row) const {
         int64_t i = row * cols + ctx.j;
-        return grad[i] * x[i] * inv_rms[row];
+        return to_float(grad[i]) * x[i] * inv_rms[row];
     }
 };
 
@@ -779,20 +783,26 @@ void scalar_backward(int op, const float* grad, const float* a, float s, float* 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void rmsnorm_forward(const float* x, const float* gamma, float* out, float* inv_rms, int64_t rows, int64_t cols, float eps) {
+void rmsnorm_forward(const float* x, const float* gamma, void* out, DType out_dtype, float* inv_rms, int64_t rows, int64_t cols,
+                     float eps) {
     if (rows == 0) return;
-    k_rmsnorm_forward<<<(unsigned)rows, kThreads>>>(x, gamma, out, inv_rms, cols, eps);
+    DG_CUDA_DISPATCH_FLOAT(out_dtype, "cuda::rmsnorm_forward", {
+        k_rmsnorm_forward<scalar_t><<<(unsigned)rows, kThreads>>>(x, gamma, static_cast<scalar_t*>(out), inv_rms, cols, eps);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
-void rmsnorm_backward(const float* grad, const float* x, const float* gamma, const float* inv_rms,
+void rmsnorm_backward(const void* grad, DType grad_dtype, const float* x, const float* gamma, const float* inv_rms,
                       float* gx, float* ggamma, int64_t rows, int64_t cols) {
     if (rows == 0) return;
-    if (gx) {
-        k_rmsnorm_backward_x<<<(unsigned)rows, kThreads>>>(grad, x, gamma, inv_rms, gx, cols);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    if (ggamma) reduce_terms(RMSNormGradGamma{grad, x, inv_rms, cols}, cols, rows, ggamma);
+    DG_CUDA_DISPATCH_FLOAT(grad_dtype, "cuda::rmsnorm_backward", {
+        const scalar_t* g = static_cast<const scalar_t*>(grad);
+        if (gx) {
+            k_rmsnorm_backward_x<scalar_t><<<(unsigned)rows, kThreads>>>(g, x, gamma, inv_rms, gx, cols);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        if (ggamma) reduce_terms(RMSNormGradGamma<scalar_t>{g, x, inv_rms, cols}, cols, rows, ggamma);
+    });
 }
 
 void layernorm_forward(const float* x, const float* gamma, const float* beta, float* out, float* mean,
