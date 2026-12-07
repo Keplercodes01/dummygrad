@@ -1003,6 +1003,39 @@ inline std::shared_ptr<Tensor> cast_n_div(const std::shared_ptr<Tensor>& x, cons
     return broadcast_binary(BinaryOp::Div, x, y);
 }
 
+// silu(g) * u, SwiGLU's gate, for g and u of one shape. On a GPU (fp32, or half precision under autocast) one
+// kernel forward and one for both gradients, instead of silu, a product and their two backward passes.
+struct SiluMulBackward : public Node {
+    std::shared_ptr<Tensor> g, u;
+    SiluMulBackward(std::shared_ptr<Tensor> g, std::shared_ptr<Tensor> u) : g(std::move(g)), u(std::move(u)) {}
+    std::string name() const override { return "SiluMulBackward"; }
+    void release_variables() override { g = u = nullptr; }
+    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override;
+    std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
+};
+
+inline std::shared_ptr<Tensor> silu_mul(const std::shared_ptr<Tensor>& g_in, const std::shared_ptr<Tensor>& u_in) {
+    DG_PROFILE_OP("silu_mul");
+    if (!g_in || !u_in) throw std::invalid_argument("silu_mul: null tensor");
+#ifdef USE_CUDA
+    if (g_in->device == Device::CUDA && u_in->device == Device::CUDA && g_in->shape == u_in->shape && g_in->dtype == u_in->dtype &&
+        (g_in->dtype == DType::Float32 || native_half(g_in))) {
+        auto g = contiguous(g_in), u = contiguous(u_in);
+        auto out = std::make_shared<Tensor>(g->shape, Device::CUDA, g->dtype, false);
+        cuda::silu_mul(g->data_ptr<void>(), u->data_ptr<void>(), out->data_ptr<void>(), g->size(), g->dtype);
+        out->requires_grad = needs_grad(g) || needs_grad(u);
+        if (out->requires_grad) {
+            auto grad_fn = std::make_shared<SiluMulBackward>(g, u);
+            grad_fn->add_next_edge(get_grad_edge(g).function);
+            grad_fn->add_next_edge(get_grad_edge(u).function);
+            out->grad_fn = grad_fn;
+        }
+        return out;
+    }
+#endif
+    return mul(silu(g_in), u_in);
+}
+
 // ========================================
 // From concat.h
 // ========================================
@@ -2124,6 +2157,8 @@ struct TransposeBackward : public Node {
     inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
     int dim0, dim1;
     TransposeBackward(int dim0, int dim1) : dim0(dim0), dim1(dim1) {}
+    // Its gradient is a view of the incoming one: a transposed incoming gradient comes back contiguous, uncopied
+    bool takes_strided_grads() const override { return true; }
 
     std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
         if (grads.empty() || !grads[0]) return {nullptr};

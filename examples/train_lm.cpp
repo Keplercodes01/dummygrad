@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
         int64_t batches = 0;
         for (int64_t w = 0; w < val.num_windows(seq_len); w += batch_size) {
             Batch b = val.windows(w, batch_size, seq_len, device);
-            total += fused_cross_entropy(model.forward(b.inputs), b.targets)->cpu()->data_ptr<float>()[0];
+            total += model.loss(b.inputs, b.targets)->cpu()->data_ptr<float>()[0];
             ++batches;
         }
         model.train();
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
         Batch b = train.sample(batch_size, seq_len, rng, device);
 
         optimizer.zero_grad(params);
-        auto loss = fused_cross_entropy(model.forward(b.inputs), b.targets);
+        auto loss = model.loss(b.inputs, b.targets);
         loss->backward();
         float grad_norm = clip_grad_norm_(params, 1.0f);
         optimizer.step(params);

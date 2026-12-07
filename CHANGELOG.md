@@ -4,6 +4,12 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 
 ## [Unreleased]
 
+### Faster
+- **20% less memory for the 100M-parameter benchmark model in fp16** (3335 MB against 4146 on a T4; 4069 against 5254 in fp32), and about 1.5% less GPU time per step (kernel time 242.8 against 246.5 ms, measured second on a hotter GPU).
+  - `model.loss(inputs, targets)` on `ModernTransformer` and `GPT`, through the new `linear_cross_entropy(hidden, weight, targets)`: the output layer and the loss without the [batch, time, vocab] logits, formed a chunk of rows at a time and dropped once they are gradients (430 MB of the saving here). `hidden_states()` gives the last normalized states. `dg_bench`, the examples and the README train with it; `dg_bench --full-logits` times the old way.
+  - Attention reads Q, K and V in place in the [batch, time, heads, dim] layout the projections write, and writes its output in it, so the transposes around it are views: its GEMMs take per-operand strides (pointer-array batched GEMMs). Shared key/value heads (grouped-query attention) are read in place instead of repeated; their gradients are formed per query head and summed per group. `MultiHeadAttention` no longer calls `repeat_kv`; the CPU, the tiled long-sequence kernels and second derivatives repeat as before.
+  - SwiGLU's `silu(gate) * up` is one kernel (`silu_mul`), and both its gradients another: 7.2 ms of kernels per step against 13.7.
+
 ### Added
 - `StudentT.variance()` and `.entropy()`, `OneHotCategorical.variance()` (they threw "not available").
 - Tests for what no test reached: Cauchy, StudentT, Chi2 and OneHotCategorical against closed forms, sample moments and Monte Carlo entropy; ConstantLR, LambdaLR, PolynomialLR; SelfAttention against attention written out; MARS (learning and rollout); every mask's values; `sinusoidal_positions`, `clip_grad_value_`, `l1loss`/`mae`, `init::eye_`/`ones_`/`uniform_`; `MappedFile` and `io::SafeTensorsFile` on good, empty, truncated and lying files.
@@ -19,6 +25,7 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 - **Masks past 2^31 elements:** `sliding_window_mask`, `prefix_causal_mask`, `bool_mask`, `alibi_bias`, `create_padding_mask` and `document_causal_mask` computed positions in 32-bit `int` on the host (overflowing, for example, at batch 8, 32 heads and 4096 tokens: undefined behaviour and out-of-bounds writes). They are now built from device ops with 64-bit sizes (`arange`, comparisons, `where`), stay on the GPU, and are differentiable to any order; the mask-specific CUDA and Metal kernels and backward nodes are gone. Values are unchanged (masked scores -1e9).
 - **Schedules that never ended or divided by zero:** `CosineAnnealingWarmRestarts` with `T0` or `T_mult` 0 looped forever; `StepLR` with `step_size` 0 divided by zero (undefined); `PolynomialLR` with `total` 0 gave NaN; `CyclicLR` with zero-length phases divided by zero; `OneCycleLR` accepted `total` 0. They throw now, as does `SequentialLR` with decreasing milestones.
 - `init::eye_` read past a 1-D tensor's shape; it throws for anything but 2-D.
+- CI: the CUDA job installs its tools from the Azure Ubuntu mirror, with retries; archive.ubuntu.com was unreachable from the runners for hours.
 - **Positions as floats:** `nonzero`, `masked_select`, `unique`, `searchsorted`, `bincount`, `randperm` and `multinomial` throw past 2^24, where float32 positions and counts round, instead of returning rounded positions. `unique` treats NaN as one value, the largest (its sort used an invalid comparison); `bincount` rejects NaN and values past 2^24 (the cast was undefined).
 
 ## [0.9.0] - 2026-11-25

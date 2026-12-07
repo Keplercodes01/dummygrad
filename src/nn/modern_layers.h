@@ -387,13 +387,8 @@ public:
           w_down(hidden_features > 0 ? hidden_features : static_cast<int>(8.0f * in_features / 3.0f), in_features, 0.0f, bias) {}
 
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) {
-        // 1. Gate projection with SiLU activation
-        auto gate = silu(w_gate.forward_autocast(x));
-        // 2. Up projection
-        auto up = w_up.forward_autocast(x);
-        // 3. Element-wise gated modulation
-        auto h = cast_n_mul(gate, up);
-        // 4. Down projection back to in_features
+        // silu(x W_gate) * (x W_up), one kernel on a GPU, then back down to in_features
+        auto h = silu_mul(w_gate.forward_autocast(x), w_up.forward_autocast(x));
         return w_down.forward(h);
     }
 
