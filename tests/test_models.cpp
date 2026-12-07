@@ -983,6 +983,9 @@ static std::string attention_layouts() {
 // backward pass reads the flash forward's log-sum-exp) at odd lengths, causal or not, with past keys, a mask, shared
 // key/value heads, heads read in place from [batch, time, heads, dim] memory, and several head dims
 static std::string flash_attention() {
+#ifndef USE_CUDA
+    return "";
+#else
     if (!has_cuda()) return "";
     struct Case { int64_t B, H, Hkv, Sq, Sk, D; bool causal, masked, strided; };
     const Case cases[] = {
@@ -1029,6 +1032,7 @@ static std::string flash_attention() {
         }
     }
     return "";
+#endif
 }
 
 static std::string lora() {
