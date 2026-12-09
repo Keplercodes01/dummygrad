@@ -51,8 +51,8 @@
 #include "nn/recurrent.h"
 #include "nn/transformer_layers.h"
 #include "nn/ssm.h"
-#include "nn/objectives.h"
-#include "nn/diffusion.h"
+#include "nn/objectives.h"   // DPO / SimPO / PPO / GRPO / InfoNCE / CLIP
+#include "nn/diffusion.h"    // noise schedules, DDPM / DDIM sampling
 #include "nn/optimizers.h"
 #include "nn/optim.h"
 #include "nn/optim_research.h"

@@ -2,7 +2,7 @@
 // loss modules, new layers, optimizers and schedules, distributions, data utilities, TensorBoard files,
 // speculative decoding, vmap / per-sample gradients, the Trainer, inspection tools, state-space
 // layers, preference / RL / contrastive objectives, metrics and diffusion schedulers. Every test is small
-// and finishes in well under a second.
+// and finishes in well under a second (diffusion sampling included: 20 + 200 tiny steps).
 //
 //   ./test_parity            all tests
 //   ./test_parity quant      only tests whose name contains "quant"
