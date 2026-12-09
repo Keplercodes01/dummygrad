@@ -1042,6 +1042,62 @@ std::string decoding_controls() {
     return "";
 }
 
+std::string train_utilities() {
+    TwoLayer m;
+    if (freeze(m, {"fc1."}) != 2 || m.fc1.W->requires_grad || !m.fc2.W->requires_grad) return "freeze";
+    if (count_parameters(m, true) != 5 * 2 + 2) return "count_parameters trainable";
+    unfreeze(m);
+    if (count_parameters(m) != 3 * 5 + 5 + 5 * 2 + 2) return "count_parameters";
+    // Linear biases are [1, out]: 2-D, so they go by name
+    auto [decay, no_decay] = decay_groups(m, {"bias"});
+    if (decay.size() != 2 || no_decay.size() != 2) return "decay_groups";
+    // Gradient norms
+    auto x = input({4, 3});
+    sum(m.forward(x))->backward();
+    auto norms = grad_norms(m);
+    if (norms.size() != 4 || norms[0].second < norms[3].second) return "grad_norms order";
+    double sq = 0;
+    for (auto& [n, v] : norms) sq += (double)v * v;
+    if (std::fabs(global_grad_norm(m.parameters()) - (float)std::sqrt(sq)) > 1e-4f) return "global_grad_norm";
+    // SAM: first_step moves by exactly rho, second_step restores before stepping
+    {
+        auto w = leaf_of(tensor({3.0f, 4.0f}));
+        optim::SGD sgd(0.1f);
+        SAM<optim::SGD> sam(sgd, 0.5f);
+        sum(square(w))->backward();  // g = (6, 8), |g| = 10
+        sam.first_step({w});
+        CHECK(near(w, {3.3f, 4.4f}, 1e-5f));
+        w->grad = nullptr;
+        sum(square(w))->backward();  // g at the perturbed point = (6.6, 8.8)
+        sam.second_step({w});
+        CHECK(near(w, {3.0f - 0.66f, 4.0f - 0.88f}, 1e-5f));
+    }
+    // Spectral norm (the existing module in layers.h): the normalized matrix has largest singular value 1
+    {
+        auto W = tensor({3, 0, 0, 0, 1, 0}, {2, 3});  // singular values: 3 and 1
+        SpectralNorm sn(2, 20);
+        CHECK(near(sn.forward(W), {1, 0, 0, 0, 1.0f / 3.0f, 0}, 1e-4f));
+    }
+    // LR finder: restores the weights and suggests a rate below the divergence point
+    {
+        TwoLayer net;
+        auto before = net.fc1.W->to_vector();
+        auto y = input({4, 2});
+        optim::SGD sgd(1e-3f);
+        auto found = lr_find(net, [&](float lr) {
+            sgd.lr = lr;
+            zero_grad(net.parameters());
+            auto loss = mse_loss(net.forward(x), y);
+            loss->backward();
+            sgd.step(net.parameters());
+            return loss->item();
+        }, 1e-5f, 100.0f, 60);
+        CHECK(near(net.fc1.W, before, 0.0f));
+        if (found.lrs.size() < 10 || !(found.suggestion > 1e-5f && found.suggestion < 100.0f)) return "lr_find suggestion";
+    }
+    return "";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1075,5 +1131,6 @@ int main(int argc, char** argv) {
     run("diffusion/schedule", diffusion_schedule);
     run("init/more", init_more);
     run("generate/decoding_controls", decoding_controls);
+    run("train/utilities", train_utilities);
     return report();
 }

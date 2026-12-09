@@ -56,6 +56,7 @@
 #include "nn/optimizers.h"
 #include "nn/optim.h"
 #include "nn/optim_research.h"
+#include "nn/train_utils.h"      // freeze, decay groups, SAM, lr_find, SpectralNorm, grad norms
 
 // 6. Reference Architectures, Generation & Pretrained Weights
 #include "models/transformer.h"
