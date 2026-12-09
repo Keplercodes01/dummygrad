@@ -1,7 +1,8 @@
 // Tests for the PyTorch-parity additions: composite ops, hooks and module tools, quantization, pruning,
 // loss modules, new layers, optimizers and schedules, distributions, data utilities, TensorBoard files,
-// speculative decoding, vmap / per-sample gradients, the Trainer, inspection tools and state-space
-// layers. Every test is small and finishes in well under a second.
+// speculative decoding, vmap / per-sample gradients, the Trainer, inspection tools, state-space
+// layers, preference / RL / contrastive objectives, metrics and diffusion schedulers. Every test is small
+// and finishes in well under a second.
 //
 //   ./test_parity            all tests
 //   ./test_parity quant      only tests whose name contains "quant"
@@ -876,6 +877,106 @@ std::string ssm_layers() {
     return "";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Objectives, metrics, diffusion
+// ---------------------------------------------------------------------------------------------
+
+std::string objectives_values() {
+    // Policy = reference: the DPO margin is 0 and the loss is log 2
+    auto c = leaf_of(tensor({-3.0f, -5.0f})), r = leaf_of(tensor({-4.0f, -2.0f}));
+    auto out = dpo_loss(c, r, c->detach(), r->detach(), 0.1f);
+    CHECK(near(out.loss, {std::log(2.0f)}, 1e-6f));
+    out.loss->backward();
+    // Raising the chosen log-prob lowers the loss: d loss / d chosen < 0, d loss / d rejected > 0
+    if (!(c->grad->to_vector()[0] < 0 && r->grad->to_vector()[0] > 0)) return "DPO gradient signs";
+    auto ipo = dpo_loss(c, r, c->detach(), r->detach(), 0.5f, PreferenceType::IPO);
+    CHECK(near(ipo.loss, {1.0f}, 1e-6f));  // (0 - 1 / (2 * 0.5))^2
+    auto simpo = simpo_loss(tensor({-1.0f}), tensor({-2.0f}), 2.0f, 0.5f);
+    CHECK(near(simpo.loss, {-std::log(1.0f / (1.0f + std::exp(-1.5f)))}, 1e-5f));
+    if (simpo.accuracy != 1.0f) return "SimPO accuracy";
+    // Sequence log-probs: uniform logits give -log V per counted token
+    auto logits = zeros({2, 3, 4});
+    auto targets = tensor({0, 1, 2, 3, 0, 1}, {2, 3});
+    auto mask = tensor({1, 1, 0, 1, 0, 0}, {2, 3});
+    CHECK(near(sequence_log_probs(logits, targets, mask), {-2 * std::log(4.0f), -std::log(4.0f)}, 1e-5f));
+    CHECK(near(sequence_log_probs(logits, targets, mask, true), {-std::log(4.0f), -std::log(4.0f)}, 1e-5f));
+    CHECK(gradcheck([&](const TensorList& x) { return sequence_log_probs(x[0], targets, mask); }, {input({2, 3, 4})}));
+    // KL estimators
+    auto lp = tensor({-1.0f, -2.0f}), ref = tensor({-1.5f, -1.0f});
+    for (float k : token_kl(lp, ref)->to_vector()) if (k < 0) return "k3 negative";
+    CHECK(near(token_kl(lp, lp), {0, 0}));
+    CHECK(near(kl_from_logits(tensor({1, 2, 3}, {1, 3}), tensor({1, 2, 3}, {1, 3})), {0}, 1e-6f));
+    CHECK(near(entropy_from_logits(zeros({1, 4})), {std::log(4.0f)}, 1e-6f));
+    // PPO at ratio 1 is -mean(A); clipping stops the gradient past 1 + clip for positive advantages
+    auto adv = tensor({1.0f, -2.0f});
+    auto logp = leaf_of(tensor({-1.0f, -1.0f}));
+    CHECK(near(ppo_clip_loss(logp, logp->detach(), adv), {0.5f}, 1e-6f));
+    auto far = leaf_of(tensor({0.0f}));
+    ppo_clip_loss(far, tensor({-1.0f}), tensor({1.0f}))->backward();  // ratio e > 1.2
+    CHECK(near(far->grad, {0.0f}));
+    auto a = grpo_advantages(tensor({1, 2, 3, 5, 5, 5}, {2, 3}));
+    CHECK(near(a, {-1, 0, 1, 0, 0, 0}, 1e-4f));  // sample std, as in TRL
+    // InfoNCE / CLIP: matching pairs score lower than shuffled ones
+    auto q = input({6, 8});
+    auto matched = info_nce_loss(q, q, 0.1f)->item();
+    auto shuffled = info_nce_loss(q, flip(q, {0}), 0.1f)->item();
+    if (!(matched < shuffled)) return "InfoNCE does not prefer matches";
+    CHECK(gradcheck([](const TensorList& x) { return clip_loss(x[0], x[1], x[2]); }, {input({4, 3}), input({4, 3}), input({1}, 1.0f, 2.0f)}));
+    return "";
+}
+
+std::string metrics_values() {
+    auto logits = tensor({0.1f, 0.9f, 0.0f, 0.8f, 0.1f, 0.1f, 0.2f, 0.3f, 0.5f, 0.6f, 0.3f, 0.1f}, {4, 3});
+    auto labels = tensor({1, 0, 1, 1});
+    if (std::fabs(metrics::accuracy(logits, labels) - 0.5f) > 1e-6f) return "accuracy";
+    if (std::fabs(metrics::accuracy(logits, labels, 2) - 1.0f) > 1e-6f) return "top-2";
+    auto cm = metrics::confusion_matrix(logits, labels, 3);
+    if (cm[1][1] != 1 || cm[1][2] != 1 || cm[1][0] != 1 || cm[0][0] != 1) return "confusion matrix";
+    auto s = metrics::precision_recall_f1(logits, labels, 3);
+    if (std::fabs(s.micro_f1 - 0.5f) > 1e-6f) return "micro f1";
+    // class 0: p = 1/2, r = 1 -> f1 2/3; class 1: p = 1, r = 1/3 -> f1 1/2; class 2: 0
+    if (std::fabs(s.macro_f1 - (2.0f / 3 + 0.5f) / 3) > 1e-5f) return "macro f1 " + std::to_string(s.macro_f1);
+    // AUROC: perfect ranking, reversed, and with a tie
+    if (metrics::auroc(tensor({0.1f, 0.4f, 0.8f, 0.9f}), tensor({0, 0, 1, 1})) != 1.0f) return "auroc perfect";
+    if (metrics::auroc(tensor({0.9f, 0.1f}), tensor({0, 1})) != 0.0f) return "auroc reversed";
+    if (std::fabs(metrics::auroc(tensor({0.5f, 0.5f, 0.1f}), tensor({1, 0, 0})) - 0.75f) > 1e-6f) return "auroc tie";
+    // Calibrated by construction: confidence 1 and always right
+    if (metrics::expected_calibration_error(tensor({1, 0, 0, 1}, {2, 2}), tensor({0, 1})) > 1e-6f) return "ece";
+    return "";
+}
+
+std::string diffusion_schedule() {
+    for (auto sched : {BetaSchedule::Linear, BetaSchedule::Cosine, BetaSchedule::ScaledLinear}) {
+        NoiseScheduler s(100, sched);
+        for (size_t i = 1; i < s.alphas_cumprod.size(); ++i) {
+            if (!(s.alphas_cumprod[i] < s.alphas_cumprod[i - 1])) return "alphas_cumprod not decreasing";
+        }
+        if (!(s.alphas_cumprod.back() < 0.6)) return "too little noise at the last step";
+    }
+    // Each prediction type's target is turned back into the true x0 and noise
+    auto x0 = input({3, 4}), noise = input({3, 4});
+    auto t = tensor({40, 40, 40});
+    for (auto p : {Prediction::Epsilon, Prediction::Velocity, Prediction::Sample}) {
+        NoiseScheduler s(100, BetaSchedule::Cosine, p);
+        auto xt = s.add_noise(x0, noise, t);
+        auto [x0_hat, eps_hat] = s.split_prediction(s.target(x0, noise, t), xt, 40);
+        CHECK(near(x0_hat, x0, 1e-4f));
+        CHECK(near(eps_hat, noise, 1e-4f));
+    }
+    // An oracle that knows x0 makes DDIM and DDPM land on x0
+    NoiseScheduler s(200, BetaSchedule::Linear);
+    auto goal = tensor({0.5f, -0.25f, 0.75f}, {1, 3});
+    auto oracle = [&](const TensorPtr& xt, const TensorPtr& tt) {
+        double a = s.alphas_cumprod[(size_t)tt->to_vector()[0]];
+        return div_scalar(sub(xt, mul_scalar(goal, (float)std::sqrt(a))), (float)std::sqrt(1.0 - a));
+    };
+    CHECK(near(s.sample(oracle, {1, 3}, 20), goal, 1e-4f));
+    CHECK(near(s.sample(oracle, {1, 3}, 0, Device::CPU, true), goal, 1e-3f));
+    CHECK(shape_is(timestep_embedding(tensor({0, 5, 9}), 7), {3, 7}));
+    CHECK(near(narrow(timestep_embedding(tensor({0}), 6), 1, 0, 3), {1, 1, 1}));
+    return "";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -904,5 +1005,8 @@ int main(int argc, char** argv) {
     run("train/trainer", trainer_loop);
     run("inspect/tools", inspect_tools);
     run("ssm/layers", ssm_layers);
+    run("objectives/values", objectives_values);
+    run("metrics/values", metrics_values);
+    run("diffusion/schedule", diffusion_schedule);
     return report();
 }
