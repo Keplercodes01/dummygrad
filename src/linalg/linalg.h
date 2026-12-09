@@ -7,6 +7,9 @@
 #include "functional.h"
 #include "linalg/dense.h"
 
+#include <cmath>
+#include <functional>
+#include <limits>
 #include <tuple>
 
 namespace linalg {
@@ -446,6 +449,111 @@ inline std::tuple<TensorPtr, TensorPtr, TensorPtr> lu(const TensorPtr& a_in) {
     auto Lo = make_op("lu_l", L, {a}, {0}, [pull](const OpContext& c, const TensorPtr& g) -> TensorList { return {pull(c, g, nullptr)}; });
     auto Uo = make_op("lu_u", U, {a}, {0}, [pull](const OpContext& c, const TensorPtr& g) -> TensorList { return {pull(c, nullptr, g)}; });
     return {P, Lo, Uo};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compositions
+// ---------------------------------------------------------------------------------------------
+
+// The ord-norm of x as a vector over dims (all when empty): ord inf / -inf for max / min |x|, 0 for the
+// number of nonzeros
+inline TensorPtr vector_norm(const TensorPtr& x, float ord = 2.0f, const std::vector<int>& dims = {}, bool keepdim = false) {
+    auto d = dims.empty() ? op_detail::all_dims(x) : dims;
+    if (std::isinf(ord)) return ord > 0 ? amax(abs(x), d, keepdim) : amin(abs(x), d, keepdim);
+    if (ord == 0.0f) {
+        NoGradGuard no_grad;
+        return sum(ne(x, 0.0f), d, keepdim);
+    }
+    return norm(x, ord, d, keepdim);
+}
+// sum(a * b) along dim
+inline TensorPtr vecdot(const TensorPtr& a, const TensorPtr& b, int dim = -1) { return sum(mul(a, b), dim, false); }
+
+// The product of a chain of matrices, multiplied in the order that needs the fewest operations (the
+// classic dynamic program on their shapes). The first may be a vector [n], the last one [n] too.
+inline TensorPtr multi_dot(const TensorList& ms_in) {
+    if (ms_in.size() < 2) throw std::invalid_argument("multi_dot: needs at least two tensors");
+    TensorList ms = ms_in;
+    bool first_vec = ms.front()->ndim() == 1, last_vec = ms.back()->ndim() == 1;
+    if (first_vec) ms.front() = unsqueeze(ms.front(), 0);
+    if (last_vec) ms.back() = unsqueeze(ms.back(), 1);
+    size_t n = ms.size();
+    std::vector<int64_t> dim(n + 1);
+    for (size_t i = 0; i < n; ++i) {
+        if (ms[i]->ndim() != 2) throw std::invalid_argument("multi_dot: inner tensors must be matrices");
+        if (i > 0 && ms[i]->shape[0] != ms[i - 1]->shape[1]) throw std::invalid_argument("multi_dot: shapes do not chain");
+        dim[i] = ms[i]->shape[0];
+    }
+    dim[n] = ms.back()->shape[1];
+    std::vector<std::vector<double>> cost(n, std::vector<double>(n, 0.0));
+    std::vector<std::vector<size_t>> split(n, std::vector<size_t>(n, 0));
+    for (size_t len = 2; len <= n; ++len) {
+        for (size_t i = 0; i + len <= n; ++i) {
+            size_t j = i + len - 1;
+            cost[i][j] = std::numeric_limits<double>::infinity();
+            for (size_t k = i; k < j; ++k) {
+                double c = cost[i][k] + cost[k + 1][j] + (double)dim[i] * (double)dim[k + 1] * (double)dim[j + 1];
+                if (c < cost[i][j]) {
+                    cost[i][j] = c;
+                    split[i][j] = k;
+                }
+            }
+        }
+    }
+    std::function<TensorPtr(size_t, size_t)> chain = [&](size_t i, size_t j) -> TensorPtr {
+        if (i == j) return ms[i];
+        return matmul(chain(i, split[i][j]), chain(split[i][j] + 1, j));
+    };
+    auto out = chain(0, n - 1);
+    if (first_vec) out = squeeze(out, 0);
+    if (last_vec) out = squeeze(out, -1);
+    return out;
+}
+
+// Q from Householder reflectors: the columns of a [m, n] below the diagonal (with an implicit 1 on it)
+// and their scales tau [k]: Q = (I - tau_0 v_0 v_0^T) ... (I - tau_{k-1} v_{k-1} v_{k-1}^T), first n columns
+inline TensorPtr householder_product(const TensorPtr& a, const TensorPtr& tau) {
+    if (a->ndim() != 2 || tau->ndim() != 1) throw std::invalid_argument("householder_product: a must be [m, n] and tau [k]");
+    int64_t m = a->shape[0], n = a->shape[1], k = tau->shape[0];
+    if (n > m || k > n) throw std::invalid_argument("householder_product: needs m >= n >= k");
+    TensorPtr lower, unit;
+    {
+        NoGradGuard no_grad;
+        lower = tril(op_detail::filled({m, n}, a->device, 1.0f), -1);
+        unit = eye(m, n, a->device);
+    }
+    auto v_all = add(mul(a, lower), unit);  // [m, n]
+    auto q = eye(m, -1, a->device);
+    for (int64_t i = 0; i < k; ++i) {
+        auto v = narrow(v_all, 1, i, 1);  // [m, 1]
+        auto t = select(tau, 0, i);
+        q = sub(q, mul(matmul(matmul(q, v), transpose(v, 0, 1)), t));
+    }
+    return narrow(q, 1, 0, n);
+}
+
+// Solves a x = b for a whole batch of right-hand sides with a pre-computed LU (P, L, U from lu())
+inline TensorPtr lu_solve(const TensorPtr& P, const TensorPtr& L, const TensorPtr& U, const TensorPtr& b) {
+    auto y = solve_triangular(L, matmul(transpose(P, -2, -1), b), false, false, true);
+    return solve_triangular(U, y, true);
+}
+
+// Inverse of a "tensor" a for tensordot: a reshaped [prod(first ind dims), rest] and inverted
+inline TensorPtr tensorinv(const TensorPtr& a, int ind = 2) {
+    std::vector<int64_t> left(a->shape.begin(), a->shape.begin() + ind), right(a->shape.begin() + ind, a->shape.end());
+    int64_t l = 1, r = 1;
+    for (int64_t d : left) l *= d;
+    for (int64_t d : right) r *= d;
+    if (l != r) throw std::invalid_argument("tensorinv: the two halves of the shape must have equal size");
+    auto shape = right;
+    shape.insert(shape.end(), left.begin(), left.end());
+    return reshape(inv(reshape(a, {l, r})), shape);
+}
+// x with tensordot(a, x, x.ndim) = b
+inline TensorPtr tensorsolve(const TensorPtr& a, const TensorPtr& b) {
+    int64_t n = b->size(), m = a->size() / std::max<int64_t>(n, 1);
+    std::vector<int64_t> xshape(a->shape.begin() + b->ndim(), a->shape.end());
+    return reshape(solve(reshape(a, {n, m}), reshape(b, {n, 1})), xshape);
 }
 
 }  // namespace linalg

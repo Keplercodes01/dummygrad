@@ -35,6 +35,7 @@
 // 5. Neural Network Layers & Optimizers
 #include "nn/linear.h"
 #include "nn/lora.h"
+#include "nn/quantize.h"
 #include "nn/embedding.h"
 #include "nn/layernorm.h"
 #include "nn/modern_layers.h"
@@ -44,10 +45,13 @@
 #include "nn/conv2d.h"
 #include "nn/maxpool2d.h"
 #include "nn/layers.h"
+#include "nn/losses.h"
+#include "nn/prune.h"
 #include "nn/recurrent.h"
 #include "nn/transformer_layers.h"
 #include "nn/optimizers.h"
 #include "nn/optim.h"
+#include "nn/optim_research.h"
 
 // 6. Reference Architectures, Generation & Pretrained Weights
 #include "models/transformer.h"
@@ -66,4 +70,5 @@
 #include "data.h"
 #include "tokenizer.h"
 #include "training.h"
+#include "tensorboard.h"
 #include "nn/grad_scaler.h"

@@ -64,7 +64,8 @@ if(ENABLE_CUDA)
         set_source_files_properties(src/backends/cuda/cuda_ops.cu src/backends/cuda/cuda_core_ops.cu
                                     src/backends/cuda/cuda_attention.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
         list(APPEND DUMMYGRAD_SOURCES src/backends/cuda/cuda_ops.cu src/backends/cuda/cuda_core_ops.cu src/backends/cuda/cuda_attention.cu
-             src/kernels/kernels_cuda.cu src/kernels/kernels_sort.cu src/kernels/kernels_fft.cu)
+             src/kernels/kernels_cuda.cu src/kernels/kernels_sort.cu src/kernels/kernels_fft.cu
+             src/backends/cuda/cuda_quant.cu)
         message(STATUS "CUDA found: ${CMAKE_CUDA_COMPILER} (archs: ${CMAKE_CUDA_ARCHITECTURES}). Building with GPU support.")
     else()
         message(STATUS "CUDA compiler not found. Building CPU-only.")

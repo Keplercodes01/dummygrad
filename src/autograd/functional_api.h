@@ -79,6 +79,52 @@ inline TensorPtr hvp(const Function& f, const TensorPtr& x, const TensorPtr& v) 
     return h ? h : zeros_like(x);
 }
 
+// f applied to every slice of x along in_dim, the results stacked along out_dim: torch.func.vmap's meaning,
+// computed by a loop (one call per slice), so f may be any function of one example. Differentiable.
+inline TensorPtr vmap(const Function& f, const TensorPtr& x, int in_dim = 0, int out_dim = 0) {
+    auto slices = unbind(x, in_dim);
+    if (slices.empty()) throw std::invalid_argument("vmap: the mapped dimension is empty");
+    TensorList outs;
+    for (auto& s : slices) outs.push_back(f(s));
+    return stack(outs, out_dim);
+}
+// Several inputs: in_dims[i] is the dimension input i is mapped over, or -1 to pass it whole to every call
+inline TensorPtr vmap(const std::function<TensorPtr(const TensorList&)>& f, const TensorList& inputs, const std::vector<int>& in_dims, int out_dim = 0) {
+    if (inputs.size() != in_dims.size()) throw std::invalid_argument("vmap: one in_dim per input");
+    int64_t n = -1;
+    std::vector<TensorList> per(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (in_dims[i] < 0) continue;
+        per[i] = unbind(inputs[i], in_dims[i]);
+        if (n >= 0 && (int64_t)per[i].size() != n) throw std::invalid_argument("vmap: mapped inputs differ in size");
+        n = (int64_t)per[i].size();
+    }
+    if (n <= 0) throw std::invalid_argument("vmap: no input is mapped, or the mapped dimension is empty");
+    TensorList outs;
+    for (int64_t b = 0; b < n; ++b) {
+        TensorList args;
+        for (size_t i = 0; i < inputs.size(); ++i) args.push_back(in_dims[i] < 0 ? inputs[i] : per[i][(size_t)b]);
+        outs.push_back(f(args));
+    }
+    return stack(outs, out_dim);
+}
+
+// Gradients of a one-element loss with respect to each of params, one example at a time: for every
+// parameter, a tensor [batch, param shape]. loss(i) computes example i's loss. For DP-SGD, influence
+// functions, gradient-noise studies.
+inline TensorList per_sample_grads(const std::function<TensorPtr(int64_t)>& loss, int64_t batch, const TensorList& params) {
+    std::vector<TensorList> rows(params.size());
+    GradModeGuard record(true);
+    for (int64_t i = 0; i < batch; ++i) {
+        auto l = loss(i);
+        auto gs = grad({l}, params, {}, false, false, true);
+        for (size_t p = 0; p < params.size(); ++p) rows[p].push_back(gs[p] ? gs[p]->detach() : zeros_like(params[p]));
+    }
+    TensorList out;
+    for (auto& r : rows) out.push_back(stack(r, 0));
+    return out;
+}
+
 // Runs f without keeping its intermediate activations and runs it again during backward: less memory
 // for one more forward pass. Random draws (dropout) are replayed identically; the autocast dtype is too.
 // f may read parameters it captures: their gradients accumulate as usual. Not differentiable twice.

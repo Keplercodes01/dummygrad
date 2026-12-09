@@ -177,7 +177,7 @@ public:
         if (is_2d) {
             out = reshape(out, {S, d_model});
         }
-        return out;
+        return run_hooks(x_in, out);
     }
 
     void visit(ModuleVisitor& v) override {

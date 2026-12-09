@@ -57,6 +57,11 @@ namespace cuda {
     // Converts n device elements between Float32, Float16 and BFloat16 (nearest even when narrowing)
     void convert(const void* in, DType in_dtype, void* out, DType out_dtype, int64_t n);
 
+    // Quantized weights (nn/quant_weight.h) to a float dtype: out[r, c] = q[r, c] * scale[c] for int8, and
+    // NF4 level * absmax[i / block] for 4-bit codes packed two per byte (element i in byte i / 2, low nibble first)
+    void dequantize_int8(const int8_t* q, const float* scale, void* out, DType out_dtype, int64_t rows, int64_t cols);
+    void dequantize_nf4(const uint8_t* packed, const float* absmax, void* out, DType out_dtype, int64_t n, int64_t block);
+
     // Fused elementwise activations. relu, gelu and silu take fp32, fp16 or bf16 elements.
     void relu_forward(const void* in, void* out, int64_t size, DType dtype = DType::Float32);
     void relu_backward(const void* in, const void* grad_out, void* grad_in, int64_t size, DType dtype = DType::Float32);

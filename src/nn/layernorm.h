@@ -195,7 +195,7 @@ public:
             grad_fn->add_next_edge(get_grad_edge(beta).function);
             out->grad_fn = grad_fn;
         }
-        return out;
+        return run_hooks(x_in, out);
     }
 
     void visit(ModuleVisitor& v) override {

@@ -21,7 +21,7 @@ public:
 
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) {
         auto h = gelu(fc1.forward_autocast(x));
-        return fc2.forward(h);
+        return run_hooks(x, fc2.forward(h));
     }
 
     void visit(ModuleVisitor& v) override {
@@ -51,7 +51,7 @@ public:
         // Pre-LN Residual Connection 2: x = x + FFN(LN2(x))
         auto norm2 = ln2.forward(x1);
         auto ffn_out = ffn.forward(norm2);
-        return add(x1, ffn_out);
+        return run_hooks(x, add(x1, ffn_out));
     }
 
     void visit(ModuleVisitor& v) override {
@@ -232,7 +232,7 @@ public:
         // Pre-RMSNorm Residual Connection 2: x = x + SwiGLU(RMSNorm2(x1))
         auto h2 = rms2.forward(x1);
         auto ffn_out = ffn.forward(h2);
-        return add(x1, ffn_out);
+        return run_hooks(x, add(x1, ffn_out));
     }
 
     void visit(ModuleVisitor& v) override {

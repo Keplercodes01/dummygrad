@@ -2767,3 +2767,4 @@ inline std::shared_ptr<Tensor> linear(const std::shared_ptr<Tensor>& x, const st
 #include "conv_ops.h"
 #include "operators.h"
 #include "graph_backward.h"
+#include "composite_ops.h"

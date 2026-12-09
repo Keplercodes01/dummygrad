@@ -174,4 +174,32 @@ inline TensorPtr istft(const TensorPtr& z, int64_t n_fft, int64_t hop, const Ten
     return center ? narrow(y, 1, n_fft / 2, T - 2 * (n_fft / 2)) : y;
 }
 
+// Real transforms over several dims: rfft along the last of dims, then full transforms along the others
+inline TensorPtr rfftn(const TensorPtr& x, std::vector<int> dims) {
+    if (dims.empty()) throw std::invalid_argument("rfftn: needs at least one dim");
+    for (auto& d : dims) d = op_detail::wrap_dim(d, x->ndim(), "rfftn");
+    auto z = rfft(x, dims.back());
+    for (size_t i = 0; i + 1 < dims.size(); ++i) z = fft(z, dims[i]);
+    return z;
+}
+// Inverse of rfftn; n_last is the real length of the last dim (default 2 (m - 1))
+inline TensorPtr irfftn(const TensorPtr& z, std::vector<int> dims, int64_t n_last = -1) {
+    if (dims.empty()) throw std::invalid_argument("irfftn: needs at least one dim");
+    for (auto& d : dims) d = op_detail::wrap_dim(d, z->ndim() - 1, "irfftn");
+    auto y = z;
+    for (size_t i = 0; i + 1 < dims.size(); ++i) y = ifft(y, dims[i]);
+    return irfft(y, dims.back(), n_last);
+}
+// Transforms of Hermitian-symmetric signals: hfft takes the half spectrum of one and returns the real
+// result of length n; ihfft is its inverse
+inline TensorPtr hfft(const TensorPtr& z, int dim = -1, int64_t n = -1) {
+    int d = op_detail::wrap_dim(dim, z->ndim() - 1, "hfft");
+    if (n < 0) n = 2 * (z->shape[(size_t)d] - 1);
+    return mul_scalar(irfft(conj(z), d, n), (float)n);
+}
+inline TensorPtr ihfft(const TensorPtr& x, int dim = -1) {
+    int d = op_detail::wrap_dim(dim, x->ndim(), "ihfft");
+    return div_scalar(conj(rfft(x, d)), (float)x->shape[(size_t)d]);
+}
+
 }  // namespace fft

@@ -153,7 +153,7 @@ public:
             grad_fn->add_next_edge(get_grad_edge(weight).function);
             out->grad_fn = grad_fn;
         }
-        return out;
+        return run_hooks(indices_in, out);
     }
 
     void visit(ModuleVisitor& v) override { v.parameter("weight", weight); }

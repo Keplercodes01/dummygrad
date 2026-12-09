@@ -179,7 +179,7 @@ public:
             grad_fn->add_next_edge(get_grad_edge(gamma).function);
             out->grad_fn = grad_fn;
         }
-        return out;
+        return run_hooks(x_in, out);
     }
 
     void visit(ModuleVisitor& v) override { v.parameter("gamma", gamma); }
@@ -394,7 +394,7 @@ public:
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) {
         // silu(x W_gate) * (x W_up), one kernel on a GPU, then back down to in_features
         auto h = silu_mul(w_gate.forward_autocast(x), w_up.forward_autocast(x));
-        return w_down.forward(h);
+        return run_hooks(x, w_down.forward(h));
     }
 
     void visit(ModuleVisitor& v) override {
