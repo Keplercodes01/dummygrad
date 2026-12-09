@@ -1,0 +1,908 @@
+// Tests for the PyTorch-parity additions: composite ops, hooks and module tools, quantization, pruning,
+// loss modules, new layers, optimizers and schedules, distributions, data utilities, TensorBoard files,
+// speculative decoding, vmap / per-sample gradients, the Trainer, inspection tools and state-space
+// layers. Every test is small and finishes in well under a second.
+//
+//   ./test_parity            all tests
+//   ./test_parity quant      only tests whose name contains "quant"
+
+#include "test_util.h"
+
+#include <filesystem>
+#include <fstream>
+#include <set>
+
+using dummygrad::gradcheck;
+
+namespace {
+
+struct TempDir {
+    std::string path;
+    explicit TempDir(const std::string& name) {
+        path = (std::filesystem::temp_directory_path() / ("dummygrad_parity_" + name)).string();
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+std::string grad_ok(const std::function<TensorPtr(const TensorList&)>& f, const TensorList& inputs) { return gradcheck(f, inputs); }
+
+// Numerical integral of exp(log_prob) over [lo, hi] (midpoint rule)
+float integral(const distributions::Distribution& d, float lo, float hi, int n = 4000) {
+    std::vector<float> xs((size_t)n);
+    float h = (hi - lo) / (float)n;
+    for (int i = 0; i < n; ++i) xs[(size_t)i] = lo + h * ((float)i + 0.5f);
+    auto lp = d.log_prob(tensor(xs, {n}))->to_vector();
+    double total = 0;
+    for (float v : lp) total += std::exp((double)v) * h;
+    return (float)total;
+}
+
+ModernTransformerConfig tiny_lm(int layers = 2, int d_model = 16) {
+    ModernTransformerConfig c;
+    c.vocab_size = 11;
+    c.max_seq_len = 24;
+    c.d_model = d_model;
+    c.n_heads = 4;
+    c.n_kv_heads = 2;
+    c.n_layers = layers;
+    c.hidden_dim = 24;
+    c.qkv_bias = c.out_bias = c.ffn_bias = false;
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Composite ops
+// ---------------------------------------------------------------------------------------------
+
+std::string ops_gradients() {
+    auto a = input({3, 4}), b = input({3, 4});
+    CHECK(grad_ok([](const TensorList& x) { return fmax(x[0], x[1]); }, {distinct({3, 4}), distinct({3, 4}, 0.15f, 0.12f)}));
+    CHECK(grad_ok([](const TensorList& x) { return logaddexp2(x[0], x[1]); }, {a, b}));
+    CHECK(grad_ok([](const TensorList& x) { return cov(x[0]); }, {input({3, 6})}));
+    CHECK(grad_ok([](const TensorList& x) { return corrcoef(x[0]); }, {input({3, 6})}));
+    CHECK(grad_ok([](const TensorList& x) { return cov(x[0], 1, nullptr, x[1]); }, {input({2, 5}), input({5}, 0.5f, 1.5f)}));
+    CHECK(grad_ok([](const TensorList& x) { return rot90(x[0], 1); }, {input({3, 4})}));
+    CHECK(grad_ok([](const TensorList& x) { return rot90(x[0], 3, {1, 2}); }, {input({2, 3, 4})}));
+    CHECK(grad_ok([](const TensorList& x) { return block_diag({x[0], x[1]}); }, {input({2, 3}), input({3, 1})}));
+    CHECK(grad_ok([](const TensorList& x) { return masked_scatter(x[0], tensor({1, 0, 1, 0, 0, 1}, {2, 3}), x[1]); }, {input({2, 3}), input({4})}));
+    CHECK(grad_ok([](const TensorList& x) { return slice_scatter(x[0], x[1], 1, 0, 4, 2); }, {input({3, 4}), input({3, 2})}));
+    CHECK(grad_ok([](const TensorList& x) { return select_scatter(x[0], x[1], 0, 1); }, {input({3, 4}), input({4})}));
+    CHECK(grad_ok([](const TensorList& x) { return diagonal_scatter(x[0], x[1], 1); }, {input({3, 4}), input({3})}));
+    CHECK(grad_ok([](const TensorList& x) { return diagonal_scatter(x[0], x[1], -1); }, {input({3, 3}), input({2})}));
+    CHECK(grad_ok([](const TensorList& x) { return renorm(x[0], 2.0f, 0, 0.5f); }, {input({3, 4}, 0.2f, 1.0f)}));
+    CHECK(grad_ok([](const TensorList& x) { return gammainc(full({4}, 2.5f), x[0]); }, {input({4}, 0.5f, 3.0f)}));
+    CHECK(grad_ok([](const TensorList& x) { return log_ndtr(x[0]); }, {input({5}, -3.0f, 3.0f)}));
+    CHECK(grad_ok([](const TensorList& x) { return ndtri(x[0]); }, {input({5}, 0.2f, 0.8f)}));
+    CHECK(grad_ok([](const TensorList& x) { return multigammaln(x[0], 3); }, {input({4}, 2.0f, 4.0f)}));
+    CHECK(grad_ok([](const TensorList& x) { return inner(x[0], x[1]); }, {input({2, 3}), input({4, 3})}));
+    CHECK(grad_ok([](const TensorList& x) { return vander(x[0], 4); }, {input({3})}));
+    CHECK(grad_ok([](const TensorList& x) { return cumulative_trapezoid(x[0]); }, {input({2, 5})}));
+    CHECK(grad_ok([](const TensorList& x) { return xlog1py(x[0], x[1]); }, {input({4}), input({4}, 0.1f, 1.0f)}));
+    CHECK(grad_ok([](const TensorList& x) { return nanmean(x[0], {1}); }, {input({3, 4})}));
+    CHECK(grad_ok([](const TensorList& x) { return baddbmm(x[0], x[1], x[2], 0.5f, 2.0f); }, {input({2, 2, 3}), input({2, 2, 4}), input({2, 4, 3})}));
+    CHECK(grad_ok([](const TensorList& x) { return linalg::multi_dot({x[0], x[1], x[2]}); }, {input({2, 5}), input({5, 1}), input({1, 3})}));
+    CHECK(grad_ok([](const TensorList& x) { return linalg::vector_norm(x[0], 3.0f, {1}); }, {input({2, 4}, 0.2f, 1.0f)}));
+    CHECK(grad_ok([](const TensorList& x) { return linalg::householder_product(x[0], x[1]); }, {input({4, 3}), input({2})}));
+    return "";
+}
+
+std::string ops_values() {
+    auto nan = std::numeric_limits<float>::quiet_NaN();
+    auto x = tensor({1.0f, nan, 3.0f, 4.0f}, {2, 2});
+    CHECK(near(nansum(x, {1}), {1.0f, 7.0f}));
+    CHECK(near(nanmean(x), {8.0f / 3.0f}));
+    CHECK(near(fmax(tensor({nan, 1.0f, 2.0f}), tensor({5.0f, nan, 1.0f})), {5.0f, 1.0f, 2.0f}));
+    CHECK(near(isclose(tensor({1.0f, 1.0f, nan}), tensor({1.0f + 1e-7f, 1.1f, nan})), {1, 0, 0}));
+    CHECK(near(isclose(tensor({nan}), tensor({nan}), 1e-5f, 1e-8f, true), {1}));
+    if (!allclose(tensor({1, 2}), tensor({1, 2.000001f}))) return "allclose";
+    CHECK(near(isin(tensor({1, 2, 3, 4, 7}), tensor({4, 1, 9})), {1, 0, 0, 1, 0}));
+    CHECK(near(isin(tensor({1, 2}), tensor({2}), true), {1, 0}));
+    CHECK(near(rot90(tensor({1, 2, 3, 4}, {2, 2})), {2, 4, 1, 3}));  // numpy.rot90([[1,2],[3,4]])
+    CHECK(near(rot90(tensor({1, 2, 3, 4}, {2, 2}), -1), {3, 1, 4, 2}));
+    CHECK(near(fliplr(tensor({1, 2, 3, 4}, {2, 2})), {2, 1, 4, 3}));
+    CHECK(near(block_diag({tensor({1, 2}, {1, 2}), tensor({3}, {1, 1})}), {1, 2, 0, 0, 0, 3}));
+    CHECK(near(tril_indices(3, 3), {0, 1, 1, 2, 2, 2, 0, 0, 1, 0, 1, 2}));
+    CHECK(near(triu_indices(2, 3, 1), {0, 0, 1, 1, 2, 2}));
+    auto u = unique_consecutive(tensor({1, 1, 2, 2, 2, 1}));
+    CHECK(near(u.values, {1, 2, 1}));
+    CHECK(near(u.counts, {2, 3, 1}));
+    CHECK(near(u.inverse, {0, 0, 1, 1, 1, 2}));
+    CHECK(shape_is(combinations(tensor({1, 2, 3, 4}), 2), {6, 2}));
+    CHECK(shape_is(combinations(tensor({1, 2, 3}), 2, true), {6, 2}));
+    CHECK(shape_is(cartesian_prod({tensor({1, 2}), tensor({3, 4, 5})}), {6, 2}));
+    auto parts = tensor_split(arange(7), 3);
+    if (parts.size() != 3 || parts[0]->size() != 3 || parts[2]->size() != 2) return "tensor_split sizes";
+    auto at = tensor_split(arange(7), {2, 5}, 0);
+    if (at.size() != 3 || at[1]->size() != 3) return "tensor_split indices";
+    CHECK(near(masked_scatter(zeros({4}), tensor({0, 1, 0, 1}), tensor({7, 8, 9})), {0, 7, 0, 8}));
+    CHECK(near(slice_scatter(zeros({5}), tensor({1, 2}), 0, 1, 5, 2), {0, 1, 0, 2, 0}));
+    CHECK(near(diagonal_scatter(zeros({2, 3}), tensor({5, 6}), 1), {0, 5, 0, 0, 0, 6}));
+    CHECK(near(heaviside(tensor({-1, 0, 2}), tensor({0.5f})), {0, 0.5f, 1}));
+    // P(1, x) = 1 - e^-x and Q = 1 - P
+    CHECK(near(gammainc(full({3}, 1.0f), tensor({0.5f, 1.0f, 4.0f})), {1 - std::exp(-0.5f), 1 - std::exp(-1.0f), 1 - std::exp(-4.0f)}, 1e-5f));
+    CHECK(near(gammaincc(tensor({3.0f}), tensor({10.0f})), {0.0027693957f}, 1e-6f, 1e-3f));
+    CHECK(near(ndtr(tensor({0.0f, 1.0f})), {0.5f, 0.8413447f}));
+    CHECK(near(ndtri(tensor({0.975f})), {1.959964f}, 1e-4f));
+    CHECK(near(log_ndtr(tensor({-30.0f})), {-454.32109f}, 1e-2f, 1e-4f));
+    CHECK(near(polygamma(1, tensor({1.0f})), {1.6449341f}, 1e-4f));
+    auto c = cov(tensor({0, 1, 2, 2, 1, 0}, {2, 3}));
+    CHECK(near(c, {1, -1, -1, 1}));
+    CHECK(near(corrcoef(tensor({0, 1, 2, 0, 2, 4}, {2, 3})), {1, 1, 1, 1}, 1e-5f));
+    CHECK(near(vander(tensor({2, 3}), 3), {4, 2, 1, 9, 3, 1}));
+    CHECK(near(vander(tensor({2, 3}), 3, true), {1, 2, 4, 1, 3, 9}));
+    CHECK(near(inner(tensor({1, 2}), tensor({3, 4})), {11}));
+    CHECK(shape_is(atleast_3d(tensor({1, 2})), {1, 2, 1}));
+    CHECK(shape_is(column_stack({tensor({1, 2}), tensor({3, 4})}), {2, 2}));
+    CHECK(shape_is(dstack({tensor({1, 2}), tensor({3, 4})}), {1, 2, 2}));
+    if (!equal(tensor({1, 2}), tensor({1, 2})) || equal(tensor({1, 2}), tensor({1, 3}))) return "equal";
+    CHECK(near(renorm(tensor({3, 4, 0.3f, 0.4f}, {2, 2}), 2.0f, 0, 1.0f), {0.6f, 0.8f, 0.3f, 0.4f}, 1e-5f));
+    return "";
+}
+
+std::string linalg_fft_values() {
+    auto a = tensor({4, 1, 0, 1, 3, 1, 0, 1, 2}, {3, 3});
+    auto b = input({3, 2});
+    auto [P, L, U] = linalg::lu(a);
+    CHECK(near(linalg::lu_solve(P, L, U, b), linalg::solve(a, b), 1e-4f));
+    {
+        auto A = input({2, 3}), B = input({3, 3}), v = input({3});
+        CHECK(near(linalg::multi_dot({A, B, v}), mv(matmul(A, B), v), 1e-5f));
+    }
+    CHECK(shape_is(linalg::multi_dot({input({3}), input({3, 4}), input({4})}), {}));
+    CHECK(near(linalg::vector_norm(tensor({-3, 1, 2}), std::numeric_limits<float>::infinity()), {3}));
+    CHECK(near(linalg::vector_norm(tensor({0, 1, 2})), {std::sqrt(5.0f)}));
+    // tau = 0 everywhere: Q is the identity's first columns
+    CHECK(near(linalg::householder_product(input({3, 2}), zeros({2})), {1, 0, 0, 1, 0, 0}));
+    auto t = tensor({2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, 0, 0, 0, 5}, {2, 2, 2, 2});
+    CHECK(near(tensordot(linalg::tensorinv(t, 2), t, 2), eye(4)->to_vector(), 1e-5f));
+    auto x = input({4, 6});
+    CHECK(near(fft::irfftn(fft::rfftn(x, {0, 1}), {0, 1}, 6), x, 1e-4f));
+    auto sig = input({8});
+    CHECK(near(fft::hfft(fft::ihfft(sig), -1, 8), sig, 1e-4f));
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modules: hooks, navigation, functional_call, containers, new layers, loss modules
+// ---------------------------------------------------------------------------------------------
+
+struct TwoLayer : Module {
+    Linear fc1{3, 5}, fc2{5, 2};
+    TensorPtr forward(const TensorPtr& x) { return fc2.forward(relu(fc1.forward(x))); }
+    void visit(ModuleVisitor& v) override {
+        v.module("fc1", fc1);
+        v.module("fc2", fc2);
+    }
+};
+
+std::string module_hooks() {
+    TwoLayer m;
+    auto x = input({4, 3});
+    TensorPtr seen;
+    auto h = m.get_submodule("fc1").register_forward_hook([&](Module&, const TensorPtr& in, const TensorPtr& out) {
+        seen = out->detach();
+        return TensorPtr();
+    });
+    auto y = m.forward(x);
+    if (!seen) return "forward hook did not run";
+    CHECK(near(seen, linear(x, m.fc1.W, m.fc1.b)));
+    // Replacing the output changes the result
+    auto zero = m.get_submodule("fc1").register_forward_hook([](Module&, const TensorPtr&, const TensorPtr& out) { return mul_scalar(out, 0.0f); });
+    auto y0 = m.forward(x);
+    CHECK(near(y0, linear(zeros({4, 5}), m.fc2.W, m.fc2.b)));
+    zero.remove();
+    zero.remove();  // twice is fine
+    CHECK(near(m.forward(x), y));
+    h.remove();
+    seen = nullptr;
+    m.forward(x);
+    if (seen) return "removed hook still ran";
+    // Grad hook sees d loss / d output and may replace it
+    TensorPtr g_seen;
+    auto gh = m.get_submodule("fc2").register_grad_hook([&](Module&, const TensorPtr& g) {
+        g_seen = g;
+        return mul_scalar(g, 2.0f);
+    });
+    m.zero_grad();
+    sum(m.forward(x))->backward();
+    if (!g_seen) return "grad hook did not run";
+    CHECK(near(g_seen, ones({4, 2})->to_vector()));
+    auto doubled = m.fc2.b->grad->to_vector();
+    gh.remove();
+    m.zero_grad();
+    sum(m.forward(x))->backward();
+    CHECK(near(m.fc2.b->grad, std::vector<float>{doubled[0] / 2, doubled[1] / 2}));
+    // Layers fire hooks through operator() and Sequential
+    auto seq = std::make_shared<Sequential>();
+    seq->add<ReLU>().add<Tanh>();
+    int calls = 0;
+    auto sh = seq->get_submodule("1").register_forward_hook([&](Module&, const TensorPtr&, const TensorPtr&) { ++calls; return TensorPtr(); });
+    seq->forward(x);
+    if (calls != 1) return "Sequential layer hook ran " + std::to_string(calls) + " times";
+    m.remove_hooks();
+    if (m.get_submodule("fc1").has_hooks()) return "remove_hooks";
+    return "";
+}
+
+std::string module_navigation() {
+    TwoLayer m;
+    auto mods = m.named_modules();
+    if (mods.size() != 3 || mods[0].first != "" || mods[1].first != "fc1") return "named_modules";
+    if (m.named_children().size() != 2) return "named_children";
+    if (m.get_tensor("fc2.bias") != m.fc2.b) return "get_tensor";
+    CHECK(expect_throw([&] { m.get_submodule("fc3"); }, "unknown submodule"));
+    int count = 0;
+    m.apply([&](Module&) { ++count; });
+    if (count != 3) return "apply";
+    // functional_call: replacement weights are used, gradients reach them, the originals come back
+    auto x = input({2, 3});
+    auto w = leaf_of(input({3, 5}));
+    auto original = m.fc1.W;
+    auto y = functional_call(m, {{"fc1.weight", w}}, [&] { return m.forward(x); });
+    if (m.fc1.W != original) return "functional_call did not restore";
+    sum(y)->backward();
+    if (!w->grad) return "no gradient for the replacement";
+    if (original->grad) return "the original weight got a gradient";
+    CHECK(expect_throw([&] { functional_call(m, {{"nope", w}}, [&] { return x; }); }, "unknown name"));
+    CHECK(expect_throw([&] { functional_call(m, {{"fc1.weight", input({2, 2})}}, [&] { return x; }); }, "wrong shape"));
+    return "";
+}
+
+std::string containers() {
+    struct Net : Module {
+        ModuleDict<Linear> heads;
+        ParameterList scales;
+        ParameterDict extra;
+        Net() {
+            heads.emplace("a", 2, 3);
+            heads.emplace("b", 2, 4);
+            scales.append(ones({3}));
+            extra.insert("temp", full({1}, 2.0f));
+        }
+        void visit(ModuleVisitor& v) override {
+            v.module("heads", heads);
+            v.module("scales", scales);
+            v.module("extra", extra);
+        }
+    } net;
+    std::set<std::string> names;
+    for (auto& [n, t] : net.named_parameters()) names.insert(n);
+    for (const char* want : {"heads.a.weight", "heads.b.bias", "scales.0", "extra.temp"}) {
+        if (!names.count(want)) return std::string("missing ") + want;
+    }
+    if (net.heads["b"].out_features() != 4 || !net.heads.contains("a") || net.heads.keys().size() != 2) return "ModuleDict access";
+    CHECK(expect_throw([&] { net.heads.at("c"); }, "missing key"));
+    return "";
+}
+
+std::string new_layers() {
+    auto x = arange(0, 8)->reshape({1, 8, 1});
+    CHECK(near(ChannelShuffle(2).forward(x), {0, 4, 1, 5, 2, 6, 3, 7}));
+    auto img = input({1, 2, 4, 4});
+    Unfold unfold({2, 2}, {2, 2});
+    Fold fold({4, 4}, {2, 2}, {2, 2});
+    CHECK(near(fold.forward(unfold.forward(img)), img));  // non-overlapping blocks: an exact round trip
+    LazyLinear lazy(7);
+    if (!lazy.parameters().empty()) return "LazyLinear has parameters before its first call";
+    CHECK(shape_is(lazy.forward(input({2, 5})), {2, 7}));
+    if (lazy.parameters().size() != 2) return "LazyLinear parameters";
+    RReLU rr;
+    rr.eval();
+    CHECK(near(rr.forward(tensor({-1.0f, 2.0f})), {-(1.0f / 8 + 1.0f / 3) / 2, 2.0f}));
+    rr.train();
+    auto r = rr.forward(full({100}, -1.0f))->to_vector();
+    for (float v : r) if (v > -1.0f / 8 + 1e-6f || v < -1.0f / 3 - 1e-6f) return "RReLU slope out of range";
+    CHECK(near(Hardtanh(-0.5f, 0.5f).forward(tensor({-1, 0.2f, 1})), {-0.5f, 0.2f, 0.5f}));
+    CHECK(near(Threshold(0.5f, -1.0f).forward(tensor({0.2f, 0.7f})), {-1.0f, 0.7f}));
+    CHECK(near(CELU(2.0f).forward(tensor({1.0f})), {1.0f}));
+    auto pix = input({1, 8, 2, 2});
+    CHECK(near(PixelUnshuffle(2).forward(PixelShuffle(2).forward(pix)), pix));
+    TransformerOptions o;
+    o.d_model = 8;
+    o.n_heads = 2;
+    o.d_ff = 16;
+    o.dropout = 0.0f;
+    TransformerEncoder enc(o, 2);
+    TransformerDecoder dec(o, 1);
+    auto mem = enc.forward(input({2, 5, 8}));
+    CHECK(shape_is(dec.forward(input({2, 3, 8}), mem), {2, 3, 8}));
+    if (enc.layers.size() != 2) return "encoder depth";
+    CHECK(near(CosineSimilarity(1).forward(tensor({1, 0}, {1, 2}), tensor({0, 1}, {1, 2})), {0}));
+    return "";
+}
+
+std::string loss_modules() {
+    auto x = input({4, 3}), y = input({4, 3});
+    CHECK(near(MSELoss()(x, y), mse_loss(x, y)));
+    CHECK(near(L1Loss(Reduction::Sum)(x, y), l1_loss(x, y, Reduction::Sum)));
+    CHECK(near(HuberLoss(0.5f)(x, y), huber_loss(x, y, 0.5f)));
+    auto logits = input({4, 5});
+    auto target = tensor({0, 4, 2, 1});
+    CHECK(near(CrossEntropyLoss(nullptr, -100, 0.1f)(logits, target), cross_entropy_loss(logits, target, nullptr, -100, 0.1f)));
+    auto probs = softmax(input({4, 5}), -1);
+    CHECK(near(CrossEntropyLoss()(logits, probs), soft_cross_entropy_loss(logits, probs)));
+    CHECK(near(NLLLoss()(log_softmax(logits, 1), target), nll_loss(log_softmax(logits, 1), target)));
+    auto p = sigmoid(x), t = tensor({1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0}, {4, 3});
+    CHECK(near(BCELoss()(p, t), binary_cross_entropy(p, t)));
+    CHECK(near(BCEWithLogitsLoss()(x, t), binary_cross_entropy_with_logits(x, t)));
+    auto negative = input({4, 3}, 2.0f, 3.0f);
+    CHECK(near(TripletMarginLoss()(x, y, negative), triplet_margin_loss(x, y, negative)));
+    return "";
+}
+
+std::string prune_masks() {
+    auto w = leaf_of(tensor({0.1f, -2.0f, 0.3f, 4.0f, -0.05f, 1.0f}, {2, 3}));
+    auto m = prune::l1_unstructured(w, 0.5f);
+    CHECK(near(w, {0, -2.0f, 0, 4.0f, 0, 1.0f}));
+    sum(mul(w, w))->backward();
+    CHECK(near(w->grad, {0, -4.0f, 0, 8.0f, 0, 2.0f}));
+    if (std::fabs(prune::sparsity({w}) - 0.5f) > 1e-6f) return "sparsity";
+    // Moving a pruned entry and re-applying zeros it again
+    ops::add_inplace(*w, *ones({2, 3}));
+    m.reapply();
+    CHECK(near(w, {0, -1.0f, 0, 5.0f, 0, 2.0f}));
+    auto a = leaf_of(tensor({1, 2, 3, 4})), b = leaf_of(tensor({0.5f, 5, 6, 7}));
+    prune::global_unstructured({a, b}, 0.25f);
+    CHECK(near(a, {0, 2, 3, 4}));
+    CHECK(near(b, {0, 5, 6, 7}));
+    auto rows = leaf_of(tensor({1, 1, 3, 3, 0.1f, 0.1f}, {3, 2}));
+    prune::ln_structured(rows, 1.0f / 3.0f, 2.0f, 0);
+    CHECK(near(rows, {1, 1, 3, 3, 0, 0}));
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quantization
+// ---------------------------------------------------------------------------------------------
+
+std::string quant_roundtrip() {
+    auto w = input({32, 24});
+    auto q8 = QuantizedWeight::quantize(w, QuantType::Int8);
+    auto err8 = amax(abs(sub(q8->dequantize(), w)))->item();
+    if (err8 > 1.0f / 127.0f) return "int8 error " + std::to_string(err8);
+    auto q4 = QuantizedWeight::quantize(w, QuantType::NF4, 64);
+    auto err4 = amax(abs(sub(q4->dequantize(), w)))->item();
+    if (err4 > 0.2f) return "nf4 error " + std::to_string(err4);
+    // Exact representable values survive NF4
+    auto exact = tensor({-1.0f, 0.0f, 1.0f, 0.5626170039176941f}, {2, 2});
+    CHECK(near(QuantizedWeight::quantize(exact, QuantType::NF4, 4)->dequantize(), exact, 1e-6f));
+    if (q4->bytes() >= q8->bytes() || q8->bytes() >= w->size() * 4) return "sizes";
+    // Odd element counts pack and unpack
+    auto odd = input({3, 5});
+    auto qo = QuantizedWeight::quantize(odd, QuantType::NF4, 4);
+    CHECK(shape_is(qo->dequantize(), {3, 5}));
+    if (has_cuda()) {
+        auto qc = QuantizedWeight::quantize(w->to(Device::CUDA), QuantType::NF4, 64);
+        CHECK(near(qc->dequantize()->to(Device::CPU), q4->dequantize(), 1e-6f));
+        CHECK(near(qc->dequantize(DType::Float16)->to(Device::CPU, DType::Float32), q4->dequantize(), 2e-3f, 2e-3f));
+        auto q8c = QuantizedWeight::quantize(w->to(Device::CUDA), QuantType::Int8);
+        CHECK(near(q8c->dequantize()->to(Device::CPU), q8->dequantize(), 1e-6f));
+    }
+    return "";
+}
+
+std::string quant_linear() {
+    Linear l(6, 4);
+    auto x = input({3, 6});
+    auto ref = l.forward(x);
+    l.quantize(QuantType::Int8);
+    if (l.W) return "W not released";
+    CHECK(near(l.forward(x), ref, 0.05f, 0.05f));
+    // dx flows through the codes; the codes get no gradient
+    auto xl = leaf_of(x);
+    sum(l.forward(xl))->backward();
+    CHECK(near(xl->grad, matmul(ones({3, 4}), transpose(l.weight(), 0, 1)), 1e-4f));
+    CHECK(gradcheck([&](const TensorList& in) { return quantized_linear(in[0], l.quant, in[1]); }, {input({2, 6}), input({1, 4})}));
+    // In the state dict as buffers; loads back into a quantized twin
+    std::set<std::string> names;
+    for (auto& [n, t] : l.state_dict()) names.insert(n);
+    if (!names.count("weight_q") || !names.count("weight_scale") || names.count("weight")) return "state_dict names";
+    Linear twin(6, 4);
+    twin.quantize(QuantType::Int8);
+    std::unordered_map<std::string, TensorPtr> sd;
+    for (auto& [n, t] : l.state_dict()) sd[n] = t;
+    twin.load_state_dict(sd);
+    CHECK(near(twin.forward(x), l.forward(x)));
+    l.dequantize();
+    if (!l.W || l.quant) return "dequantize";
+    CHECK(near(l.forward(x), ref, 0.05f, 0.05f));
+    return "";
+}
+
+std::string quant_qlora() {
+    manual_seed(3);
+    TwoLayer m;
+    int n = quantize(m, QuantType::NF4, {}, {"fc2"});
+    if (n != 1 || !m.fc1.quant || m.fc2.quant) return "quantize selection";
+    add_lora(m, 2, 4.0f, {"fc1"});
+    auto params = trainable_parameters(m);
+    if (params.size() != 2) return "trainable: " + std::to_string(params.size());
+    auto x = input({16, 3}), y = input({16, 2});
+    optim::AdamW opt(1e-2f);
+    float first = 0, last = 0;
+    for (int i = 0; i < 40; ++i) {
+        zero_grad(params);
+        auto loss = mse_loss(m.forward(x), y);
+        loss->backward();
+        opt.step(params);
+        if (i == 0) first = loss->item();
+        last = loss->item();
+    }
+    if (!(last < first)) return "QLoRA loss did not fall";
+    CHECK(expect_throw([&] { m.fc1.merge_lora(); }, "merge into codes"));
+    if (model_bytes(m) <= 0) return "model_bytes";
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Optimizers and schedules
+// ---------------------------------------------------------------------------------------------
+
+template <typename Opt>
+std::string minimizes(Opt opt, int steps = 150, float target = 0.05f) {
+    manual_seed(1);
+    auto w = leaf_of(input({4, 3}, -2.0f, 2.0f));
+    auto goal = input({4, 3});
+    float first = -1, last = 0;
+    for (int i = 0; i < steps; ++i) {
+        w->grad = nullptr;
+        auto loss = sum(square(sub(w, goal)));
+        loss->backward();
+        opt.step({w});
+        if (first < 0) first = loss->item();
+        last = loss->item();
+    }
+    if (!(last < first * target)) return "loss " + std::to_string(first) + " -> " + std::to_string(last);
+    return "";
+}
+
+std::string optimizers_research() {
+    CHECK(minimizes(optim::LAMB(5e-2f, 0.9f, 0.999f, 1e-6f, 0.0f)));
+    CHECK(minimizes(optim::LARS(0.1f, 0.9f, 0.0f, 2e-2f), 300));
+    CHECK(minimizes(optim::Adan(5e-2f, 0.98f, 0.92f, 0.99f, 1e-8f, 0.0f)));
+    CHECK(minimizes(optim::AdEMAMix(5e-2f, 0.9f, 0.999f, 0.99f, 1.0f, 20), 300));
+    CHECK(minimizes(optim::Shampoo(5e-2f, 0.5f, 0.0f, 5), 200));
+    // Sophia with h = 2 (the true Hessian of this quadratic)
+    {
+        optim::Sophia opt(5e-2f, 0.9f, 0.99f, 1.0f, 0.0f);
+        auto w = leaf_of(input({5}, -2.0f, 2.0f));
+        float first = -1, last = 0;
+        for (int i = 0; i < 200; ++i) {
+            w->grad = nullptr;
+            auto loss = sum(square(w));
+            loss->backward();
+            if (i % 5 == 0) {
+                auto g = w->grad;
+                w->grad = full({5}, 2.0f);  // stands in for a sampled-label gradient: h ~ g^2 * B
+                opt.update_hessian({w}, 1.0f);
+                w->grad = g;
+            }
+            opt.step({w});
+            if (first < 0) first = loss->item();
+            last = loss->item();
+        }
+        if (!(last < first * 0.05f)) return "Sophia did not converge";
+    }
+    // Schedule-free: eval() moves to the average and train() back, exactly
+    {
+        optim::ScheduleFreeAdamW opt(1e-1f, 0.9f, 0.999f, 5);
+        auto w = leaf_of(input({6}));
+        for (int i = 0; i < 400; ++i) {
+            w->grad = nullptr;
+            sum(square(sub_scalar(w, 1.0f)))->backward();
+            opt.step({w});
+        }
+        auto y = w->to_vector();
+        opt.eval({w});
+        auto x = w->to_vector();
+        CHECK(near(x, std::vector<float>(6, 1.0f), 0.15f));
+        opt.train({w});
+        CHECK(near(w->to_vector(), y, 1e-5f));
+        opt.eval({w});
+        CHECK(expect_throw([&] { w->grad = ones({6}); opt.step({w}); }, "step in eval mode"));
+    }
+    return "";
+}
+
+std::string schedules_more() {
+    optim::WarmupCosineLR wc(1.0f, 10, 110, 0.1f);
+    if (std::fabs(wc.lr_at(0) - 0.1f) > 1e-6f || std::fabs(wc.lr_at(9) - 1.0f) > 1e-6f) return "warmup";
+    if (std::fabs(wc.lr_at(60) - 0.55f) > 1e-5f || std::fabs(wc.lr_at(500) - 0.1f) > 1e-6f) return "cosine";
+    optim::WarmupStableDecayLR wsd(1.0f, 10, 100, 20);
+    if (wsd.lr_at(50) != 1.0f || std::fabs(wsd.lr_at(90) - 0.5f) > 1e-6f) return "wsd";
+    optim::ChainedScheduler chain({std::make_shared<optim::ConstantLR>(2.0f), std::make_shared<optim::ExponentialLR>(1.0f, 0.5f)});
+    if (std::fabs(chain.lr_at(2) - 0.5f) > 1e-6f) return "chained " + std::to_string(chain.lr_at(2));
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Distributions
+// ---------------------------------------------------------------------------------------------
+
+std::string distributions_more() {
+    using namespace distributions;
+    auto s = [](float v) { return tensor({v}); };
+    // Densities integrate to one
+    struct Case {
+        std::string name;
+        std::shared_ptr<Distribution> d;
+        float lo, hi;
+    };
+    std::vector<Case> cases = {
+        {"Weibull", std::make_shared<Weibull>(s(1.5f), s(2.0f)), 0.0f, 15.0f},
+        {"Pareto", std::make_shared<Pareto>(s(1.0f), s(3.0f)), 1.0f, 200.0f},
+        {"Kumaraswamy", std::make_shared<Kumaraswamy>(s(2.0f), s(3.0f)), 0.0f, 1.0f},
+        {"VonMises", std::make_shared<VonMises>(s(0.5f), s(2.0f)), -3.14159265f, 3.14159265f},
+        {"FisherSnedecor", std::make_shared<FisherSnedecor>(s(5.0f), s(8.0f)), 0.0f, 60.0f},
+        {"RelaxedBernoulli", std::make_shared<RelaxedBernoulli>(1.5f, s(0.3f)), 0.0f, 1.0f},
+        {"ContinuousBernoulli", std::make_shared<ContinuousBernoulli>(s(0.8f)), 0.0f, 1.0f},
+        {"ContinuousBernoulli(0.5)", std::make_shared<ContinuousBernoulli>(s(0.0f)), 0.0f, 1.0f},
+    };
+    for (auto& c : cases) {
+        float total = integral(*c.d, c.lo, c.hi, 20000);
+        if (std::fabs(total - 1.0f) > 2e-2f) return c.name + " integrates to " + std::to_string(total);
+    }
+    // Sample means match mean()
+    manual_seed(5);
+    auto check_mean = [](const Distribution& d, float tol, const std::string& name) -> std::string {
+        float sample = mean(d.sample({20000}))->item(), exact = d.mean()->item();
+        return std::fabs(sample - exact) <= tol * std::max(1.0f, std::fabs(exact)) ? "" : name + " sample mean " + std::to_string(sample) + " vs " + std::to_string(exact);
+    };
+    CHECK(check_mean(Weibull(s(1.5f), s(2.0f)), 0.03f, "Weibull"));
+    CHECK(check_mean(Pareto(s(1.0f), s(4.0f)), 0.03f, "Pareto"));
+    CHECK(check_mean(Kumaraswamy(s(2.0f), s(3.0f)), 0.03f, "Kumaraswamy"));
+    CHECK(check_mean(NegativeBinomial(s(5.0f), s(0.3f)), 0.05f, "NegativeBinomial"));
+    CHECK(check_mean(VonMises(s(0.5f), s(4.0f)), 0.03f, "VonMises"));
+    CHECK(check_mean(FisherSnedecor(s(5.0f), s(10.0f)), 0.05f, "FisherSnedecor"));
+    // The negative binomial's probabilities add up to one
+    {
+        NegativeBinomial nb(s(3.0f), s(-0.5f));
+        auto lp = nb.log_prob(arange(0, 300));
+        if (std::fabs(sum(exp(lp))->item() - 1.0f) > 1e-3f) return "NegativeBinomial pmf";
+    }
+    // Multinomial counts add up to n, and the pmf of a binomial matches
+    {
+        Multinomial mn(10, tensor({0.2f, 0.3f, 0.5f}), true);
+        auto draws = mn.sample({50});
+        CHECK(near(sum(draws, 1, false), std::vector<float>(50, 10.0f)));
+        Binomial b(10, s(0.2f), true);
+        Multinomial two(10, tensor({0.2f, 0.8f}), true);
+        CHECK(near(two.log_prob(tensor({3, 7})), b.log_prob(s(3.0f)), 1e-4f));
+    }
+    // Transformed: Exp of a Normal is a LogNormal
+    {
+        auto base = std::make_shared<Normal>(s(0.3f), s(0.7f));
+        TransformedDistribution td(base, {std::make_shared<ExpTransform>()});
+        LogNormal ln(s(0.3f), s(0.7f));
+        auto x = tensor({0.5f, 1.0f, 2.5f});
+        CHECK(near(td.log_prob(x), ln.log_prob(x), 1e-5f));
+        TransformedDistribution affine(std::make_shared<Normal>(s(0.0f), s(1.0f)), {std::make_shared<AffineTransform>(s(2.0f), s(3.0f))});
+        CHECK(near(affine.log_prob(x), Normal(s(2.0f), s(3.0f)).log_prob(x), 1e-5f));
+        TransformedDistribution squashed(std::make_shared<Normal>(s(0.0f), s(1.0f)), {std::make_shared<TanhTransform>()});
+        if (std::fabs(integral(squashed, -1.0f, 1.0f, 20000) - 1.0f) > 2e-2f) return "tanh-squashed normal";
+    }
+    // A mixture of two normals
+    {
+        auto comps = std::make_shared<Normal>(tensor({-1.0f, 2.0f}), tensor({0.5f, 1.0f}));
+        MixtureSameFamily mix(log(tensor({0.3f, 0.7f})), comps);
+        auto x = tensor({0.0f, 1.5f});
+        auto manual = log(add(mul_scalar(exp(Normal(s(-1.0f), s(0.5f)).log_prob(x)), 0.3f), mul_scalar(exp(Normal(s(2.0f), s(1.0f)).log_prob(x)), 0.7f)));
+        CHECK(near(mix.log_prob(x), manual, 1e-5f));
+        CHECK(near(mix.mean(), {0.3f * -1.0f + 0.7f * 2.0f}, 1e-5f));
+        CHECK(shape_is(mix.sample({7}), {7}));
+    }
+    // Independent sums the event dims
+    {
+        auto n = std::make_shared<Normal>(zeros({2, 3}), ones({2, 3}));
+        Independent ind(n, 1);
+        CHECK(near(ind.log_prob(zeros({2, 3})), sum(n->log_prob(zeros({2, 3})), -1, false)));
+    }
+    // Relaxed one-hot: draws on the simplex, density integrates on a 2-simplex
+    {
+        RelaxedOneHotCategorical r(1.5f, tensor({0.2f, -0.4f}));
+        CHECK(near(sum(r.rsample({5}), -1, false), std::vector<float>(5, 1.0f), 1e-5f));
+        int n = 4000;
+        std::vector<float> ys;
+        for (int i = 0; i < n; ++i) {
+            float y0 = (i + 0.5f) / n;
+            ys.push_back(y0);
+            ys.push_back(1.0f - y0);
+        }
+        auto lp = r.log_prob(tensor(ys, {n, 2}))->to_vector();
+        double total = 0;
+        for (float v : lp) total += std::exp((double)v) / n;
+        if (std::fabs(total - 1.0) > 2e-2) return "RelaxedOneHotCategorical density " + std::to_string(total);
+    }
+    // Low-rank Gaussian = full one with that covariance
+    {
+        auto W = input({3, 2}), D = input({3}, 0.5f, 1.0f), loc = input({3});
+        auto lr = low_rank_multivariate_normal(loc, W, D);
+        auto full_cov = MultivariateNormal::from_covariance(loc, add(matmul(W, transpose(W, 0, 1)), diag_embed(D)));
+        auto x = input({3});
+        CHECK(near(lr.log_prob(x), full_cov.log_prob(x), 1e-4f));
+    }
+    // Gradients flow through rsample
+    {
+        auto scale = leaf_of(s(1.5f)), conc = leaf_of(s(2.0f));
+        Weibull w(scale, conc);
+        sum(w.rsample({10}))->backward();
+        if (!scale->grad || !conc->grad) return "Weibull rsample gradients";
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data, TensorBoard
+// ---------------------------------------------------------------------------------------------
+
+std::string data_utilities() {
+    auto X = arange(0, 20)->reshape({10, 2});
+    auto Y = arange(0, 10);
+    auto ds = std::make_shared<TensorDataset>(X, Y);
+    auto b = ds->get(3);
+    CHECK(near(b.inputs, {6, 7}));
+    CHECK(near(b.targets, {3}));
+    auto parts = random_split(ds, {0.7, 0.3}, 1);
+    if (parts.size() != 2 || parts[0]->size() != 7 || parts[1]->size() != 3) return "random_split sizes";
+    std::set<int64_t> seen;
+    for (auto& p : parts) for (int64_t i : p->indices()) seen.insert(i);
+    if (seen.size() != 10) return "random_split overlap";
+    CHECK(expect_throw([&] { random_split(ds, {4, 4}); }, "lengths not adding up"));
+    ConcatDataset cat_ds({ds, parts[1]});
+    if (cat_ds.size() != 13) return "ConcatDataset size";
+    CHECK(near(cat_ds.get(10).targets, {(float)parts[1]->indices()[0]}));
+    // Distributed shards: disjoint, together everything, equal sizes
+    std::set<int64_t> all;
+    size_t per = 0;
+    for (int r = 0; r < 3; ++r) {
+        auto shard = samplers::distributed(r, 3, true, 4)(10, 0);
+        if (r == 0) per = shard.size();
+        if (shard.size() != per) return "uneven shards";
+        all.insert(shard.begin(), shard.end());
+    }
+    if (all.size() != 10 || per != 4) return "distributed sampler coverage";
+    // Weighted: a zero weight is never drawn; draws follow the weights
+    auto draws = samplers::weighted({0.0, 1.0, 3.0}, 4000, true, 2)(3, 0);
+    int64_t counts[3] = {0, 0, 0};
+    for (int64_t d : draws) counts[d]++;
+    if (counts[0] != 0 || std::fabs((double)counts[2] / (double)counts[1] - 3.0) > 0.4) return "weighted sampler";
+    auto unique_draws = samplers::weighted({1, 1, 1, 1}, 4, false, 2)(4, 0);
+    if (std::set<int64_t>(unique_draws.begin(), unique_draws.end()).size() != 4) return "weighted without replacement";
+    // A loader following a sampler
+    DataLoader loader(X, Y, 2, false);
+    loader.set_sampler([](int64_t, int64_t) { return std::vector<int64_t>{9, 8, 7}; });
+    if (loader.num_batches() != 2) return "sampler batches";
+    CHECK(near(loader.batch(0).targets, {9, 8}));
+    CHECK(expect_throw([&] { loader.set_sampler([](int64_t, int64_t) { return std::vector<int64_t>{11}; }); }, "out of range sampler"));
+    return "";
+}
+
+std::string tensorboard_file() {
+    TempDir dir("tb");
+    std::string path;
+    {
+        SummaryWriter tb(dir.path + "/run");
+        tb.add_scalar("loss", 0.5f, 1);
+        tb.add_histogram("w", input({100}), 1);
+        tb.add_text("note", "hello", 1);
+        path = tb.path();
+    }
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    // Walk the records, checking each length and data checksum
+    size_t pos = 0;
+    int records = 0;
+    while (pos < bytes.size()) {
+        if (pos + 12 > bytes.size()) return "truncated header";
+        uint64_t len;
+        uint32_t len_crc, data_crc;
+        std::memcpy(&len, &bytes[pos], 8);
+        std::memcpy(&len_crc, &bytes[pos + 8], 4);
+        if (len_crc != tensorboard_detail::masked_crc(&bytes[pos], 8)) return "length checksum";
+        if (pos + 12 + len + 4 > bytes.size()) return "truncated record";
+        std::memcpy(&data_crc, &bytes[pos + 12 + len], 4);
+        if (data_crc != tensorboard_detail::masked_crc(&bytes[pos + 12], (size_t)len)) return "data checksum";
+        pos += 12 + len + 4;
+        ++records;
+    }
+    if (records != 4) return "records: " + std::to_string(records);
+    // CRC-32C of "123456789" is 0xE3069283
+    if (tensorboard_detail::crc32c("123456789", 9) != 0xE3069283u) return "crc32c";
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generation, autograd tools, training loop, inspection, state-space layers
+// ---------------------------------------------------------------------------------------------
+
+std::string speculative() {
+    manual_seed(11);
+    ModernTransformer target(tiny_lm(2, 16));
+    ModernTransformer draft(tiny_lm(1, 16));
+    auto prompt = tensor({1, 4, 2});
+    GenerateOptions g;
+    g.max_new_tokens = 12;
+    g.temperature = 0.0f;
+    auto greedy = generate(target, prompt, g);
+    SpeculativeOptions o;
+    o.max_new_tokens = 12;
+    o.temperature = 0.0f;
+    o.draft_tokens = 3;
+    SpeculativeStats stats;
+    auto spec = speculative_generate(target, draft, prompt, o, &stats);
+    CHECK(near(spec, greedy));
+    if (stats.target_passes >= 12) return "no speedup in target passes: " + std::to_string(stats.target_passes);
+    // Draft = target: everything is accepted
+    auto self = speculative_generate(target, target, prompt, o, &stats);
+    CHECK(near(self, greedy));
+    if (stats.accepted != stats.proposed) return "self-draft rejected tokens";
+    // Sampling runs and stays in the vocabulary
+    o.temperature = 1.0f;
+    auto sampled = speculative_generate(target, draft, prompt, o)->to_vector();
+    for (float t : sampled) if (t < 0 || t >= 11) return "token out of range";
+    if (sampled.size() != 15) return "sampled length " + std::to_string(sampled.size());
+    return "";
+}
+
+std::string vmap_and_per_sample() {
+    auto x = input({5, 3}), w = input({3, 2});
+    auto f = [&](const TensorPtr& row) { return tanh(matmul(unsqueeze(row, 0), w)); };
+    CHECK(near(autograd::vmap(f, x), unsqueeze(tanh(matmul(x, w)), 1)));
+    auto g = autograd::vmap([](const TensorList& a) { return mul(a[0], a[1]); }, {x, tensor({2, 2, 2})}, {0, -1});
+    CHECK(near(g, mul_scalar(x, 2.0f)));
+    auto wl = leaf_of(w);
+    auto y = input({5, 2});
+    auto per = autograd::per_sample_grads([&](int64_t i) { return mse_loss(matmul(narrow(x, 0, i, 1), wl), narrow(y, 0, i, 1), Reduction::Sum); }, 5, {wl});
+    CHECK(shape_is(per[0], {5, 3, 2}));
+    wl->grad = nullptr;
+    mse_loss(matmul(x, wl), y, Reduction::Sum)->backward();
+    CHECK(near(sum(per[0], 0, false), wl->grad, 1e-4f));
+    return "";
+}
+
+std::string trainer_loop() {
+    TempDir dir("trainer");
+    manual_seed(2);
+    TwoLayer m;
+    auto x = input({32, 3}), y = mul_scalar(sum(x, 1, true), 0.5f);
+    auto y2 = cat({y, neg(y)}, 1);
+    TrainerConfig cfg;
+    cfg.max_steps = 60;
+    cfg.grad_accum = 2;
+    cfg.clip_norm = 5.0f;
+    cfg.log_every = 20;
+    cfg.eval_every = 20;
+    cfg.checkpoint_path = dir.path + "/ckpt.safetensors";
+    cfg.log_dir = dir.path + "/logs";
+    cfg.verbose = false;
+    optim::AdamW opt(1e-2f);
+    Trainer<optim::AdamW> trainer(m, opt, cfg, std::make_shared<optim::WarmupCosineLR>(1e-2f, 5, 60));
+    int steps_seen = 0;
+    trainer.on_step = [&](int64_t, float) { ++steps_seen; };
+    auto loss_fn = [&](int64_t, int64_t micro) { return mse_loss(m.forward(narrow(x, 0, micro * 16, 16)), narrow(y2, 0, micro * 16, 16)); };
+    auto eval_fn = [&] { return mse_loss(m.forward(x), y2)->item(); };
+    float before = eval_fn();
+    auto state = trainer.fit(loss_fn, eval_fn);
+    if (state.step != 60 || steps_seen != 60) return "steps";
+    if (!(trainer.best_eval() < before * 0.5f)) return "did not learn: " + std::to_string(before) + " -> " + std::to_string(trainer.best_eval());
+    if (!std::filesystem::exists(cfg.checkpoint_path) || !std::filesystem::exists(cfg.checkpoint_path + ".best")) return "checkpoints";
+    if (!std::filesystem::exists(cfg.log_dir + "/metrics.csv")) return "metrics.csv";
+    // A second trainer resumes at step 60 and runs to 80
+    TwoLayer m2;
+    optim::AdamW opt2(1e-2f);
+    cfg.max_steps = 80;
+    Trainer<optim::AdamW> again(m2, opt2, cfg);
+    auto loss2 = [&](int64_t, int64_t micro) { return mse_loss(m2.forward(narrow(x, 0, micro * 16, 16)), narrow(y2, 0, micro * 16, 16)); };
+    int resumed_steps = 0;
+    again.on_step = [&](int64_t, float) { ++resumed_steps; };
+    auto s2 = again.fit(loss2);
+    if (s2.step != 80 || resumed_steps != 20) return "resume: " + std::to_string(s2.step) + ", " + std::to_string(resumed_steps);
+    return "";
+}
+
+std::string inspect_tools() {
+    ModernTransformer model(tiny_lm());
+    auto text = summary(model);
+    if (text.find("parameters:") == std::string::npos || text.find("blocks") == std::string::npos) return "summary text";
+    std::string attn;
+    for (auto& [name, mm] : model.named_modules()) {
+        if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".attn") == 0) {
+            attn = name;
+            break;
+        }
+    }
+    if (attn.empty()) return "no attention module found";
+    auto ids = tensor({1, 2, 3, 4}, {1, 4});
+    TensorPtr clean;
+    {
+        ActivationCache cache(model, {attn});
+        clean = model.forward(ids);
+        if (!cache.contains(attn)) return "cache missed " + attn;
+        CHECK(shape_is(cache[attn], {1, 4, 16}));
+        auto corrupted_ids = tensor({5, 6, 7, 8}, {1, 4});
+        auto stored = cache[attn];
+        // Patching the clean activation into a corrupted run changes its output
+        auto base = model.forward(corrupted_ids);
+        auto h = patch_with(model, attn, stored);
+        auto patched = model.forward(corrupted_ids);
+        h.remove();
+        if (near(patched, base, 1e-6f).empty()) return "patching had no effect";
+    }
+    if (model.get_submodule(attn).has_hooks()) return "cache left hooks behind";
+    auto h = zero_ablate(model, attn);
+    auto ablated = model.forward(ids);
+    h.remove();
+    if (near(ablated, clean, 1e-6f).empty()) return "ablation had no effect";
+    CHECK(near(model.forward(ids), clean));
+    return "";
+}
+
+std::string ssm_layers() {
+    // The parallel scan equals the sequential recurrence
+    auto a = input({2, 7, 3}, 0.2f, 0.9f), b = input({2, 7, 3}), h0 = input({2, 3});
+    auto scan = linear_scan(a, b, 1, h0)->to_vector();
+    auto av = a->to_vector(), bv = b->to_vector(), hv = h0->to_vector();
+    for (int n = 0; n < 2; ++n)
+        for (int c = 0; c < 3; ++c) {
+            float h = hv[(size_t)(n * 3 + c)];
+            for (int t = 0; t < 7; ++t) {
+                size_t i = (size_t)((n * 7 + t) * 3 + c);
+                h = av[i] * h + bv[i];
+                if (std::fabs(scan[i] - h) > 1e-5f) return "scan mismatch at t=" + std::to_string(t);
+            }
+        }
+    CHECK(gradcheck([](const TensorList& x) { return linear_scan(x[0], x[1], 1); }, {input({1, 5, 2}, 0.2f, 0.9f), input({1, 5, 2})}));
+    CHECK(gradcheck([](const TensorList& x) { return causal_depthwise_conv1d(x[0], x[1], x[2]); }, {input({1, 5, 3}), input({3, 2}), input({3})}));
+    // Causality: changing step 3 leaves steps 0..2 alone
+    MambaBlock mamba(8, 4);
+    auto x = input({1, 6, 8});
+    auto y = mamba.forward(x);
+    CHECK(shape_is(y, {1, 6, 8}));
+    auto x2 = x->clone()->detach();
+    x2->data_ptr<float>()[3 * 8] += 1.0f;
+    auto y2 = mamba.forward(x2);
+    CHECK(near(narrow(y2, 1, 0, 3), narrow(y, 1, 0, 3)));
+    sum(y)->backward();
+    for (auto& [name, p] : mamba.named_parameters()) {
+        if (!p->grad) return "no gradient for " + name;
+    }
+    MinGRU gru(3, 4);
+    CHECK(shape_is(gru.forward(input({2, 5, 3})), {2, 5, 4}));
+    return "";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1) g_filter = argv[1];
+    manual_seed(0);
+    std::cout << "dummygrad parity test suite (CUDA " << (has_cuda() ? "available" : "not available") << ")\n";
+    run("ops/gradients", ops_gradients);
+    run("ops/values", ops_values);
+    run("ops/linalg_fft", linalg_fft_values);
+    run("module/hooks", module_hooks);
+    run("module/navigation", module_navigation);
+    run("module/containers", containers);
+    run("layers/new", new_layers);
+    run("layers/losses", loss_modules);
+    run("prune/masks", prune_masks);
+    run("quant/roundtrip", quant_roundtrip);
+    run("quant/linear", quant_linear);
+    run("quant/qlora", quant_qlora);
+    run("optim/research", optimizers_research);
+    run("optim/schedules", schedules_more);
+    run("distributions/more", distributions_more);
+    run("data/utilities", data_utilities);
+    run("tensorboard/file", tensorboard_file);
+    run("generate/speculative", speculative);
+    run("autograd/vmap", vmap_and_per_sample);
+    run("train/trainer", trainer_loop);
+    run("inspect/tools", inspect_tools);
+    run("ssm/layers", ssm_layers);
+    return report();
+}

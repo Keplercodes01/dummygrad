@@ -251,13 +251,14 @@ inline TensorPtr renorm(const TensorPtr& x, float p, int dim, float maxnorm) {
     int d = op_detail::wrap_dim(dim, x->ndim(), "renorm");
     std::vector<int> others;
     for (int i = 0; i < (int)x->ndim(); ++i) if (i != d) others.push_back(i);
-    TensorPtr factor;
+    auto n = others.empty() ? abs(x) : norm(x, p, others, true);
+    TensorPtr over;
     {
         NoGradGuard no_grad;
-        auto n = others.empty() ? abs(x) : norm(x, p, others, true);
-        factor = where(gt(n, maxnorm), div(full_like(n, maxnorm), add_scalar(n, 1e-7f)), 1.0f);
+        over = gt(n, maxnorm);
     }
-    return mul(x, factor);
+    // The scale depends on x through the norm, and its gradient includes that dependence (as in PyTorch)
+    return mul(x, where(over, rdiv_scalar(maxnorm, add_scalar(n, 1e-7f)), 1.0f));
 }
 
 // Cumulative trapezoid-rule integral along the last dimension (one element shorter)

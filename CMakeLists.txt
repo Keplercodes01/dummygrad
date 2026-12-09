@@ -196,6 +196,10 @@ if(DUMMYGRAD_BUILD_TESTS)
     target_link_libraries(test_models PRIVATE dummygrad_engine)
     add_test(NAME test_models COMMAND test_models)
 
+    add_executable(test_parity tests/test_parity.cpp)
+    target_link_libraries(test_parity PRIVATE dummygrad_engine)
+    add_test(NAME test_parity COMMAND test_parity)
+
     # Against transformers on downloaded models: tests/compare_pretrained.py runs it (not a ctest)
     add_executable(pretrained_dump tests/pretrained_dump.cpp)
     target_link_libraries(pretrained_dump PRIVATE dummygrad_engine)
