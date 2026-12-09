@@ -6,6 +6,8 @@
 //   o.max_new_tokens = 100;
 //   o.temperature = 0.8f;
 //   o.top_p = 0.95f;
+//   o.stop_sequences = {tok.encode("\n\n")};       // also: penalties, no_repeat_ngram_size, logit_bias,
+//                                                  // logits_processor (constrained decoding)
 //   auto ids = generate(model, prompt, o);          // [batch, time + up to 100]
 //
 //   auto best = beam_search(model, prompt, {});     // the most likely continuations
@@ -33,6 +35,20 @@ struct GenerateOptions {
     int64_t pad = 0;                  // fills rows after their end
     // Called with every step's tokens, one per row (pad for rows that have ended); false stops
     std::function<bool(const std::vector<int64_t>&)> on_tokens;
+
+    // OpenAI-style penalties on the generated tokens (not the prompt): logit -= frequency_penalty * count
+    // + presence_penalty * (count > 0)
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    // No n-gram of this size appears twice in a row (prompt included); 0: off
+    int64_t no_repeat_ngram_size = 0;
+    // Added to the logits of these tokens at every step (-inf bans a token)
+    std::vector<std::pair<int64_t, float>> logit_bias;
+    // A row ends once its generated tokens end with any of these sequences (which stay in the output)
+    std::vector<std::vector<int64_t>> stop_sequences;
+    // Last word on the logits of every row and step, after the options above and before sampling:
+    // (row, tokens so far including the prompt, logits [vocab]), e.g. for grammar-constrained decoding
+    std::function<void(int64_t, const std::vector<int64_t>&, std::vector<float>&)> logits_processor;
 };
 
 namespace generate_detail {
@@ -92,7 +108,10 @@ inline TensorPtr id_column(const std::vector<int64_t>& ids, Device device) {
 }  // namespace generate_detail
 
 // Draws a token from one row of logits. u is uniform on [0, 1); seen lists the tokens to penalize.
-inline int64_t sample_logits(const float* logits, int64_t vocab, const GenerateOptions& o, const std::vector<int64_t>& seen, double u) {
+// prompt_len says where the generated tokens in seen start (for the frequency / presence penalties), row
+// which row this is (for logits_processor).
+inline int64_t sample_logits(const float* logits, int64_t vocab, const GenerateOptions& o, const std::vector<int64_t>& seen, double u,
+                             int64_t prompt_len = 0, int64_t row = 0) {
     // Written so that NaN options fail too
     if (!(o.temperature >= 0.0f) || !(o.repetition_penalty > 0.0f)) throw std::invalid_argument("generate: temperature must be >= 0 and repetition_penalty > 0");
     if (!(o.min_p >= 0.0f && o.min_p <= 1.0f) || !(o.top_p >= 0.0f && o.top_p <= 1.0f) || o.top_k < 0) {
@@ -108,7 +127,35 @@ inline int64_t sample_logits(const float* logits, int64_t vocab, const GenerateO
             l[(size_t)t] = l[(size_t)t] > 0.0f ? l[(size_t)t] / o.repetition_penalty : l[(size_t)t] * o.repetition_penalty;
         }
     }
-    generate_detail::check_logits(l.data(), vocab, "generate");  // after the penalty, which can overflow
+    if (o.frequency_penalty != 0.0f || o.presence_penalty != 0.0f) {
+        std::vector<int64_t> count((size_t)vocab, 0);
+        for (size_t i = (size_t)std::max<int64_t>(0, prompt_len); i < seen.size(); ++i) {
+            if (seen[i] >= 0 && seen[i] < vocab) count[(size_t)seen[i]]++;
+        }
+        for (int64_t t = 0; t < vocab; ++t) {
+            if (count[(size_t)t] > 0) l[(size_t)t] -= o.frequency_penalty * (float)count[(size_t)t] + o.presence_penalty;
+        }
+    }
+    for (const auto& [t, bias] : o.logit_bias) {
+        if (t < 0 || t >= vocab) throw std::out_of_range("generate: logit_bias token out of range");
+        l[(size_t)t] += bias;
+    }
+    if (o.no_repeat_ngram_size > 0 && (int64_t)seen.size() + 1 >= o.no_repeat_ngram_size) {
+        // Ban every token that would complete an n-gram already present: earlier n-grams whose first n - 1
+        // tokens equal the last n - 1 tokens of the row
+        int64_t n = o.no_repeat_ngram_size, len = (int64_t)seen.size();
+        for (int64_t start = 0; start + n <= len; ++start) {
+            bool match = true;
+            for (int64_t j = 0; j < n - 1 && match; ++j) match = seen[(size_t)(start + j)] == seen[(size_t)(len - n + 1 + j)];
+            int64_t banned = seen[(size_t)(start + n - 1)];
+            if (match && banned >= 0 && banned < vocab) l[(size_t)banned] = -std::numeric_limits<float>::infinity();
+        }
+    }
+    if (o.logits_processor) {
+        o.logits_processor(row, seen, l);
+        if ((int64_t)l.size() != vocab) throw std::logic_error("generate: logits_processor changed the vocabulary size");
+    }
+    generate_detail::check_logits(l.data(), vocab, "generate");  // after the penalties, which can overflow
     if (o.temperature == 0.0f || o.top_k == 1) return (int64_t)(std::max_element(l.begin(), l.end()) - l.begin());
 
     // Candidates: (probability, token), the most likely ones when top_k asks for them
@@ -182,13 +229,22 @@ std::shared_ptr<Tensor> generate(Model& model, const std::shared_ptr<Tensor>& pr
         int64_t vocab = (int64_t)logits.size() / B;
         auto u = rand({B})->to_vector();
         std::vector<int64_t> tokens((size_t)B, o.pad);
+        auto ended_before = ended;  // rows that get pad this step
         for (int64_t b = 0; b < B; ++b) {
             if (ended[(size_t)b]) continue;
-            int64_t t = sample_logits(logits.data() + b * vocab, vocab, o, rows[(size_t)b], (double)u[(size_t)b]);
+            int64_t t = sample_logits(logits.data() + b * vocab, vocab, o, rows[(size_t)b], (double)u[(size_t)b], T, b);
             tokens[(size_t)b] = t;
             ended[(size_t)b] = std::find(o.eos.begin(), o.eos.end(), t) != o.eos.end();
         }
-        for (int64_t b = 0; b < B; ++b) rows[(size_t)b].push_back(tokens[(size_t)b]);
+        for (int64_t b = 0; b < B; ++b) {
+            auto& r = rows[(size_t)b];
+            r.push_back(tokens[(size_t)b]);
+            if (ended_before[(size_t)b] || ended[(size_t)b]) continue;
+            for (const auto& stop : o.stop_sequences) {
+                if (stop.empty() || stop.size() > r.size() - (size_t)T) continue;
+                if (std::equal(stop.begin(), stop.end(), r.end() - (std::ptrdiff_t)stop.size())) ended[(size_t)b] = 1;
+            }
+        }
         bool more = !o.on_tokens || o.on_tokens(tokens);
         if (!more || std::all_of(ended.begin(), ended.end(), [](char e) { return e != 0; })) break;
         if (step + 1 < steps) next = generate_detail::id_column(tokens, device);

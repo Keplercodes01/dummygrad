@@ -977,6 +977,71 @@ std::string diffusion_schedule() {
     return "";
 }
 
+std::string init_more() {
+    auto w = zeros({4, 9});
+    init::orthogonal_(w, 2.0f);
+    CHECK(near(matmul(w, transpose(w, 0, 1)), mul_scalar(eye(4), 4.0f)->to_vector(), 1e-5f));  // rows orthogonal, norm 2
+    auto tall = zeros({9, 4});
+    init::orthogonal_(tall);
+    CHECK(near(matmul(transpose(tall, 0, 1), tall), eye(4), 1e-5f));
+    // A dirac-initialized convolution is the identity
+    auto k = zeros({3, 3, 3, 3});
+    init::dirac_(k);
+    auto x = input({2, 3, 5, 5});
+    CHECK(near(conv2d(x, k, 1, 1), x, 1e-6f));
+    auto s = zeros({10, 6});
+    init::sparse_(s, 0.3f);
+    auto v = s->to_vector();
+    for (int c = 0; c < 6; ++c) {
+        int zeros_in_col = 0;
+        for (int r = 0; r < 10; ++r) zeros_in_col += v[(size_t)(r * 6 + c)] == 0.0f;
+        if (zeros_in_col < 3) return "sparse_ column " + std::to_string(c);
+    }
+    if (std::fabs(init::calculate_gain("tanh") - 5.0f / 3.0f) > 1e-6f || std::fabs(init::calculate_gain("leaky_relu", 0.2f) - std::sqrt(2.0f / 1.04f)) > 1e-6f) return "calculate_gain";
+    CHECK(expect_throw([] { init::calculate_gain("swish"); }, "unknown nonlinearity"));
+    return "";
+}
+
+std::string decoding_controls() {
+    std::vector<float> l = {1.0f, 3.0f, 2.0f, 0.0f};
+    GenerateOptions o;
+    o.temperature = 0.0f;
+    // logit_bias can ban the favourite
+    o.logit_bias = {{1, -std::numeric_limits<float>::infinity()}};
+    if (sample_logits(l.data(), 4, o, {}, 0.5) != 2) return "logit_bias";
+    o.logit_bias.clear();
+    // Frequency penalty counts generated tokens only: token 1 in the prompt is not penalized
+    o.frequency_penalty = 1.5f;
+    if (sample_logits(l.data(), 4, o, {1, 1}, 0.5, 2) != 1) return "penalized the prompt";
+    if (sample_logits(l.data(), 4, o, {0, 1}, 0.5, 1) != 2) return "frequency penalty";  // 3 - 1.5 < 2
+    o.frequency_penalty = 0.0f;
+    o.presence_penalty = 0.5f;
+    if (sample_logits(l.data(), 4, o, {1}, 0.5) != 1) return "presence penalty too strong";  // 2.5 > 2
+    o.presence_penalty = 0.0f;
+    // no_repeat_ngram: "2 1" already occurred, the row ends in 2, so 1 is banned
+    o.no_repeat_ngram_size = 2;
+    if (sample_logits(l.data(), 4, o, {2, 1, 0, 2}, 0.5) != 2) return "no_repeat_ngram";
+    if (sample_logits(l.data(), 4, o, {2, 1, 0, 3}, 0.5) != 1) return "no_repeat_ngram over-banned";
+    o.no_repeat_ngram_size = 0;
+    // A processor that allows only even tokens (standing in for a grammar mask)
+    o.logits_processor = [](int64_t, const std::vector<int64_t>&, std::vector<float>& logits) {
+        for (size_t t = 1; t < logits.size(); t += 2) logits[t] = -std::numeric_limits<float>::infinity();
+    };
+    if (sample_logits(l.data(), 4, o, {}, 0.5) != 2) return "logits_processor";
+    // Stop sequences end generation after the sequence, in a real model
+    manual_seed(4);
+    ModernTransformer model(tiny_lm());
+    GenerateOptions g;
+    g.temperature = 0.0f;
+    g.max_new_tokens = 8;
+    auto full_out = generate(model, tensor({1, 2, 3}), g)->to_vector();
+    g.stop_sequences = {{(int64_t)full_out[3], (int64_t)full_out[4]}};
+    auto stopped = generate(model, tensor({1, 2, 3}), g)->to_vector();
+    if (stopped.size() != 5) return "stop sequence: length " + std::to_string(stopped.size());
+    CHECK(near(stopped, std::vector<float>(full_out.begin(), full_out.begin() + 5), 0.0f));
+    return "";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1008,5 +1073,7 @@ int main(int argc, char** argv) {
     run("objectives/values", objectives_values);
     run("metrics/values", metrics_values);
     run("diffusion/schedule", diffusion_schedule);
+    run("init/more", init_more);
+    run("generate/decoding_controls", decoding_controls);
     return report();
 }

@@ -7,8 +7,10 @@
 #include "module.h"
 #include "linear.h"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,6 +68,83 @@ inline void kaiming_normal_(const std::shared_ptr<Tensor>& t, float slope = 0.0f
 inline void eye_(const std::shared_ptr<Tensor>& t) {
     if (t->ndim() != 2) throw std::invalid_argument("init::eye_: the tensor must be 2-D");
     set_values(t, eye(t->shape[0], t->shape[1]));
+}
+// The recommended gain for a nonlinearity (as torch.nn.init.calculate_gain): "linear", "conv*",
+// "sigmoid" -> 1, "tanh" -> 5/3, "relu" -> sqrt 2, "leaky_relu" -> sqrt(2 / (1 + param^2)), "selu" -> 3/4
+inline float calculate_gain(const std::string& nonlinearity, float param = 0.01f) {
+    if (nonlinearity == "linear" || nonlinearity == "sigmoid" || nonlinearity.rfind("conv", 0) == 0) return 1.0f;
+    if (nonlinearity == "tanh") return 5.0f / 3.0f;
+    if (nonlinearity == "relu") return std::sqrt(2.0f);
+    if (nonlinearity == "leaky_relu") return std::sqrt(2.0f / (1.0f + param * param));
+    if (nonlinearity == "selu") return 0.75f;
+    throw std::invalid_argument("init::calculate_gain: unknown nonlinearity " + nonlinearity);
+}
+// A (semi-)orthogonal matrix, scaled by gain (Saxe et al., 2014): the tensor is viewed as
+// [shape[0], everything else]; rows are orthonormal when there are fewer rows than columns, columns
+// otherwise. Gram-Schmidt on a Gaussian draw, in double precision on the host.
+inline void orthogonal_(const std::shared_ptr<Tensor>& t, float gain = 1.0f) {
+    if (t->ndim() < 2) throw std::invalid_argument("init::orthogonal_: needs at least two dimensions");
+    int64_t rows = t->shape[0], cols = t->size() / rows;
+    bool transposed = rows < cols;
+    int64_t n = transposed ? cols : rows, k = transposed ? rows : cols;  // k orthonormal vectors of length n
+    auto draw = normal({k, n})->to_vector();
+    std::vector<double> q(draw.begin(), draw.end());
+    for (int64_t i = 0; i < k; ++i) {
+        double* v = &q[(size_t)(i * n)];
+        for (int pass = 0; pass < 2; ++pass) {  // twice is enough for full precision
+            for (int64_t j = 0; j < i; ++j) {
+                const double* u = &q[(size_t)(j * n)];
+                double dot = 0;
+                for (int64_t e = 0; e < n; ++e) dot += u[e] * v[e];
+                for (int64_t e = 0; e < n; ++e) v[e] -= dot * u[e];
+            }
+        }
+        double norm = 0;
+        for (int64_t e = 0; e < n; ++e) norm += v[e] * v[e];
+        norm = std::sqrt(norm);
+        for (int64_t e = 0; e < n; ++e) v[e] /= norm;
+    }
+    std::vector<float> out((size_t)(rows * cols));
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c) out[(size_t)(r * cols + c)] = gain * (float)(transposed ? q[(size_t)(r * n + c)] : q[(size_t)(c * n + r)]);
+    set_values(t, op_detail::from_values(out, t->shape, Device::CPU));
+}
+// Identity-preserving convolution weights [out, in / groups, k...]: the centre tap of each kernel is 1
+// for out channel i and in channel i (within each group), so the layer starts as the identity
+inline void dirac_(const std::shared_ptr<Tensor>& t, int64_t groups = 1) {
+    if (t->ndim() < 3 || t->ndim() > 5) throw std::invalid_argument("init::dirac_: needs a 3-, 4- or 5-D convolution weight");
+    int64_t out = t->shape[0], in = t->shape[1];
+    if (out % groups != 0) throw std::invalid_argument("init::dirac_: out channels must divide into groups");
+    int64_t per_group = out / groups, spatial = t->size() / (out * in);
+    int64_t centre = 0, stride = 1;
+    for (int64_t d = t->ndim() - 1; d >= 2; --d) {
+        centre += (t->shape[(size_t)d] / 2) * stride;
+        stride *= t->shape[(size_t)d];
+    }
+    std::vector<float> v((size_t)t->size(), 0.0f);
+    for (int64_t g = 0; g < groups; ++g)
+        for (int64_t i = 0; i < std::min(per_group, in); ++i) v[(size_t)(((g * per_group + i) * in + i) * spatial + centre)] = 1.0f;
+    set_values(t, op_detail::from_values(v, t->shape, Device::CPU));
+}
+// A 2-D weight with a fraction `sparsity` of each column set to zero and the rest drawn from N(0, std)
+// (Martens, 2010)
+inline void sparse_(const std::shared_ptr<Tensor>& t, float sparsity, float std = 0.01f) {
+    if (t->ndim() != 2) throw std::invalid_argument("init::sparse_: the tensor must be 2-D");
+    int64_t rows = t->shape[0], cols = t->shape[1];
+    auto v = normal({rows, cols}, 0.0f, std)->to_vector();
+    int64_t zeros_per_col = (int64_t)std::ceil(sparsity * (float)rows);
+    std::vector<int64_t> order((size_t)rows);
+    for (int64_t c = 0; c < cols; ++c) {
+        std::iota(order.begin(), order.end(), int64_t(0));
+        std::shuffle(order.begin(), order.end(), g_gen);
+        for (int64_t i = 0; i < zeros_per_col; ++i) v[(size_t)(order[(size_t)i] * cols + c)] = 0.0f;
+    }
+    set_values(t, op_detail::from_values(v, t->shape, Device::CPU));
+}
+// N(0, std / sqrt(2 * n_layers)): GPT-2's scaling for the projections that write into the residual stream,
+// which keeps the residual's variance from growing with depth
+inline void residual_normal_(const std::shared_ptr<Tensor>& t, int64_t n_layers, float std = 0.02f) {
+    normal_(t, 0.0f, std / std::sqrt(2.0f * (float)n_layers));
 }
 
 }  // namespace init
