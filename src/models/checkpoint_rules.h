@@ -20,6 +20,7 @@
 // - layout: torch.nn.Linear keeps its weight [out, in] and Linear here keeps [in, out], so the weight of every
 //   Linear in the model is transposed unless the rule says as_stored()
 // - precision and place: fp16 / bf16 checkpoints load into each tensor's own dtype and device
+// - size-1 dimensions: a [12] tensor loads into a [1, 12] one (a Linear's bias), and saves as [12] again
 // - packed tensors: Rule::split cuts one tensor into equal parts along a dimension (and joins them to save)
 // - row order: reorder_rows(order) puts checkpoint row order[k] at row k (before transposing)
 // - sharded checkpoints (model.safetensors.index.json)
@@ -160,13 +161,29 @@ inline std::string shape_text(const std::vector<int64_t>& s) {
     return out + "]";
 }
 
-// The names of the model's Linear weights, which torch stores transposed
-inline std::unordered_set<std::string> linear_weights(Module& model) {
+// The names of the model's Linear weights (which torch stores transposed) or biases (kept [1, out] here, [out] in a
+// checkpoint)
+inline std::unordered_set<std::string> linear_tensors(Module& model, const char* which) {
     std::unordered_set<std::string> out;
     for (auto& [name, m] : model.named_modules()) {
         auto* l = dynamic_cast<Linear*>(m);
-        if (l && l->W) out.insert(name.empty() ? "weight" : name + ".weight");
+        const bool has = std::string(which) == "weight" ? (l && l->W) : (l && l->b);
+        if (has) out.insert(name.empty() ? std::string(which) : name + "." + which);
     }
+    return out;
+}
+
+// The shape without its size-1 dimensions: [1, 12] and [12] hold the same numbers in the same order
+inline std::vector<int64_t> squeezed(const std::vector<int64_t>& s) {
+    std::vector<int64_t> out;
+    for (int64_t d : s) if (d != 1) out.push_back(d);
+    return out;
+}
+
+// A contiguous CPU float tensor with another shape of the same size
+inline std::shared_ptr<Tensor> reshaped(const std::shared_ptr<Tensor>& t, const std::vector<int64_t>& shape) {
+    auto out = std::make_shared<Tensor>(shape, Device::CPU, DType::Float32, false);
+    std::memcpy(out->data_ptr<float>(), t->data_ptr<float>(), (size_t)t->size() * sizeof(float));
     return out;
 }
 
@@ -211,7 +228,7 @@ inline void load_pretrained(Module& model, const pretrained::Checkpoint& checkpo
     NoGradGuard no_grad;
     std::unordered_map<std::string, std::shared_ptr<Tensor>> own;
     for (auto& [name, t] : model.state_dict()) own.emplace(name, t);
-    const auto linear = detail::linear_weights(model);
+    const auto linear = detail::linear_tensors(model, "weight");
     std::unordered_set<std::string> written;
     std::vector<std::string> errors;
     for (const std::string& name : checkpoint.names()) {
@@ -259,6 +276,7 @@ inline void load_pretrained(Module& model, const pretrained::Checkpoint& checkpo
             }
             if (flip) t = detail::transposed_copy(t);
             const auto& dst = it->second;
+            if (t->shape != dst->shape && detail::squeezed(t->shape) == detail::squeezed(dst->shape)) t = detail::reshaped(t, dst->shape);
             if (t->shape != dst->shape) {
                 errors.push_back(name + " -> " + target + ": " + detail::shape_text(t->shape) + (flip ? " after transposing" : "") +
                                  ", the model has " + detail::shape_text(dst->shape));
@@ -297,7 +315,7 @@ inline std::unordered_map<std::string, std::shared_ptr<Tensor>> pretrained_tenso
     NoGradGuard no_grad;
     std::map<std::string, std::shared_ptr<Tensor>> own;  // sorted, so that layers come out in a fixed order
     for (auto& [name, t] : model.state_dict()) own.emplace(name, t);
-    const auto linear = detail::linear_weights(model);
+    const auto linear = detail::linear_tensors(model, "weight"), biases = detail::linear_tensors(model, "bias");
     std::unordered_map<std::string, std::shared_ptr<Tensor>> out;
     std::unordered_set<std::string> saved;
     std::vector<std::string> errors;
@@ -320,6 +338,7 @@ inline std::unordered_map<std::string, std::shared_ptr<Tensor>> pretrained_tenso
                     break;
                 }
                 auto t = make_contiguous(it->second)->to(Device::CPU, DType::Float32);
+                if (biases.count(target)) t = detail::reshaped(t, {t->size()});  // [out], as torch keeps a bias
                 if (detail::transposes(rule, target, linear)) {
                     if (t->shape.size() != 2) {
                         errors.push_back(target + ": only a 2-D tensor can be transposed");
