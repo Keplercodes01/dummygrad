@@ -4,6 +4,25 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+Flash attention, pretrained weights for any architecture, and a leaner engine:
+- fp16 attention on CUDA no longer forms score matrices, forward or backward. The training step is 8% (23M parameters) to 12% (100M) faster on a T4, and attention's own time drops from 25 to 9.5 ms forward and from 45 to 31 ms backward.
+- `load_pretrained` / `save_pretrained` load a Hugging Face checkpoint into any model by name rules, so the engine needs no code per architecture.
+- The Metal and TPU backends, duplicate legacy optimizers and losses, and Qwen support are removed: about 3,800 lines.
+
+How it was tested:
+- CI runs every suite on Linux (with and without BLAS) and macOS, and under ASan + UBSan and TSan. All pass.
+- On a Colab T4, the flash kernels match the GEMM path on outputs and all three gradients in 11 cases, and `test_models`, `test_engine` and `test_parity` pass.
+- GPT-2 and SmolLM-135M, loaded through the rules, match Hugging Face's logits to within 3.3e-6 in fp32 and give the same greedy text.
+
+### Upgrading
+- `Device::MPS` and `Device::TPU` are gone: use `Device::CPU` (with Accelerate on Apple Silicon) or `Device::CUDA`.
+- `load_llama` no longer reads Qwen2 or Qwen3 checkpoints, and `attention_bias` means biases on all four attention projections.
+- `SGD` is `optim::SGD`, whose default learning rate is 1e-3 instead of 0.01. Pass the rate explicitly to keep the old one.
+- `load_llama` and `load_gpt2` are strict about unknown checkpoint tensors: one that no rule covers is an error that names it, where it used to be skipped. The tensors known to appear in these checkpoints are ignored explicitly.
+- `nn/conv1d.h` and `nn/conv2d.h` are gone; `conv1d` and `conv2d` come with `dummy_core.h` as before.
+
 ### Added
 - **Pretrained weights into any architecture**: `load_pretrained(model, dir, rules)` and `save_pretrained` map checkpoint tensors to a model's parameters by name rules (`pretrained::Rule`), with `{i}` for layer numbers, Linear weights transposed automatically, packed tensors split (`Rule::split`), rows reordered (`reorder_rows`), unused tensors dropped (`Rule::ignore`), and any stored dtype loaded into each tensor's own dtype and device. Strict by default, with errors that name the checkpoint and model tensors. `load_llama`, `save_llama` and `load_gpt2` are now rule lists (`llama_rules`, `gpt2_rules`), so the rest of their code is gone.
 - **Flash attention on CUDA** (fp16, tensor cores, head dims a multiple of 16 up to 128): forward and backward kernels that never form the [queries, keys] score matrices, with the masks, causality, past keys, shared key/value heads and strided layouts of the GEMM path. Deterministic (no atomics). On by default under fp16 autocast; `cuda::set_attention_flash(false)` and `dg_bench --no-flash` turn it off.
