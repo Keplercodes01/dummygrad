@@ -415,6 +415,7 @@ optim::OneCycleLR schedule(0.02f, total_steps);
 | Numerics | `linalg`, `fft`, `distributions`, reproducible counter-based random numbers |
 | Modules | forward and gradient hooks, `named_modules`, `get_submodule`, `functional_call`, `vmap`, per-sample gradients, pruning, int8 / NF4 quantization |
 | Objectives | DPO, IPO, SimPO, PPO, GRPO, KL estimators, InfoNCE, CLIP, distillation, diffusion (DDPM / DDIM) |
+| Reinforcement learning | environments and vector environments, GAE, rollout and (prioritized) replay buffers, target updates, PPO / DQN / SAC losses; GRPO rollouts and losses, reward models (`rl.h`) |
 | Interpretability | activation caching, patching and ablation, sparse autoencoders, logit lens, linear probes |
 
 #### Training, alignment and interpretability
@@ -438,6 +439,15 @@ auto out = dpo_loss(sequence_log_probs(policy.forward(chosen), chosen_targets, c
                     sequence_log_probs(policy.forward(rejected), rejected_targets, rejected_mask),
                     ref_chosen, ref_rejected, /*beta=*/0.1f);
 out.loss->backward();                                       // out.accuracy, out.chosen_reward, ...
+
+// GRPO: 8 samples of each prompt (prompts of any length, one batch), group-normalized rewards
+auto r = rl::sample_prompts(policy, prompts, /*group=*/8, o);
+TensorPtr old_lp, ref_lp;
+{ NoGradGuard ng; old_lp = rl::token_log_probs_of(policy, r, o.temperature).first;
+                  ref_lp = rl::token_log_probs_of(reference, r, o.temperature).first; }
+auto adv = reshape(grpo_advantages(r.by_prompt(rewards)), {rewards->size()});   // rewards [rows]
+auto [lp, mask] = rl::token_log_probs_of(policy, r, o.temperature);
+rl::grpo_loss(lp, old_lp, ref_lp, adv, mask).loss->backward();
 
 // Inference: speculative decoding with a small draft model; stop sequences and constrained decoding
 auto ids = speculative_generate(big, small, prompt, {/*max_new_tokens=*/128});
@@ -788,6 +798,7 @@ dummygrad's advantage is per-op overhead (no Python, no dispatcher), which domin
 ./build/test_models
 ./build/test_engine
 ./build/test_parity              # PyTorch-parity and research-toolkit additions
+./build/test_rl                  # reinforcement learning
 ```
 
 - **Gradients:** about 240 ops against finite differences, and nearly all of their second derivatives.
