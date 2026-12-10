@@ -7,8 +7,10 @@
 #include "module.h"
 #include "linear.h"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,6 +69,83 @@ inline void eye_(const std::shared_ptr<Tensor>& t) {
     if (t->ndim() != 2) throw std::invalid_argument("init::eye_: the tensor must be 2-D");
     set_values(t, eye(t->shape[0], t->shape[1]));
 }
+// The recommended gain for a nonlinearity (as torch.nn.init.calculate_gain): "linear", "conv*",
+// "sigmoid" -> 1, "tanh" -> 5/3, "relu" -> sqrt 2, "leaky_relu" -> sqrt(2 / (1 + param^2)), "selu" -> 3/4
+inline float calculate_gain(const std::string& nonlinearity, float param = 0.01f) {
+    if (nonlinearity == "linear" || nonlinearity == "sigmoid" || nonlinearity.rfind("conv", 0) == 0) return 1.0f;
+    if (nonlinearity == "tanh") return 5.0f / 3.0f;
+    if (nonlinearity == "relu") return std::sqrt(2.0f);
+    if (nonlinearity == "leaky_relu") return std::sqrt(2.0f / (1.0f + param * param));
+    if (nonlinearity == "selu") return 0.75f;
+    throw std::invalid_argument("init::calculate_gain: unknown nonlinearity " + nonlinearity);
+}
+// A (semi-)orthogonal matrix, scaled by gain (Saxe et al., 2014): the tensor is viewed as
+// [shape[0], everything else]; rows are orthonormal when there are fewer rows than columns, columns
+// otherwise. Gram-Schmidt on a Gaussian draw, in double precision on the host.
+inline void orthogonal_(const std::shared_ptr<Tensor>& t, float gain = 1.0f) {
+    if (t->ndim() < 2) throw std::invalid_argument("init::orthogonal_: needs at least two dimensions");
+    int64_t rows = t->shape[0], cols = t->size() / rows;
+    bool transposed = rows < cols;
+    int64_t n = transposed ? cols : rows, k = transposed ? rows : cols;  // k orthonormal vectors of length n
+    auto draw = normal({k, n})->to_vector();
+    std::vector<double> q(draw.begin(), draw.end());
+    for (int64_t i = 0; i < k; ++i) {
+        double* v = &q[(size_t)(i * n)];
+        for (int pass = 0; pass < 2; ++pass) {  // twice is enough for full precision
+            for (int64_t j = 0; j < i; ++j) {
+                const double* u = &q[(size_t)(j * n)];
+                double dot = 0;
+                for (int64_t e = 0; e < n; ++e) dot += u[e] * v[e];
+                for (int64_t e = 0; e < n; ++e) v[e] -= dot * u[e];
+            }
+        }
+        double norm = 0;
+        for (int64_t e = 0; e < n; ++e) norm += v[e] * v[e];
+        norm = std::sqrt(norm);
+        for (int64_t e = 0; e < n; ++e) v[e] /= norm;
+    }
+    std::vector<float> out((size_t)(rows * cols));
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c) out[(size_t)(r * cols + c)] = gain * (float)(transposed ? q[(size_t)(r * n + c)] : q[(size_t)(c * n + r)]);
+    set_values(t, op_detail::from_values(out, t->shape, Device::CPU));
+}
+// Identity-preserving convolution weights [out, in / groups, k...]: the centre tap of each kernel is 1
+// for out channel i and in channel i (within each group), so the layer starts as the identity
+inline void dirac_(const std::shared_ptr<Tensor>& t, int64_t groups = 1) {
+    if (t->ndim() < 3 || t->ndim() > 5) throw std::invalid_argument("init::dirac_: needs a 3-, 4- or 5-D convolution weight");
+    int64_t out = t->shape[0], in = t->shape[1];
+    if (out % groups != 0) throw std::invalid_argument("init::dirac_: out channels must divide into groups");
+    int64_t per_group = out / groups, spatial = t->size() / (out * in);
+    int64_t centre = 0, stride = 1;
+    for (int64_t d = t->ndim() - 1; d >= 2; --d) {
+        centre += (t->shape[(size_t)d] / 2) * stride;
+        stride *= t->shape[(size_t)d];
+    }
+    std::vector<float> v((size_t)t->size(), 0.0f);
+    for (int64_t g = 0; g < groups; ++g)
+        for (int64_t i = 0; i < std::min(per_group, in); ++i) v[(size_t)(((g * per_group + i) * in + i) * spatial + centre)] = 1.0f;
+    set_values(t, op_detail::from_values(v, t->shape, Device::CPU));
+}
+// A 2-D weight with a fraction `sparsity` of each column set to zero and the rest drawn from N(0, std)
+// (Martens, 2010)
+inline void sparse_(const std::shared_ptr<Tensor>& t, float sparsity, float std = 0.01f) {
+    if (t->ndim() != 2) throw std::invalid_argument("init::sparse_: the tensor must be 2-D");
+    int64_t rows = t->shape[0], cols = t->shape[1];
+    auto v = normal({rows, cols}, 0.0f, std)->to_vector();
+    int64_t zeros_per_col = (int64_t)std::ceil(sparsity * (float)rows);
+    std::vector<int64_t> order((size_t)rows);
+    for (int64_t c = 0; c < cols; ++c) {
+        std::iota(order.begin(), order.end(), int64_t(0));
+        std::shuffle(order.begin(), order.end(), g_gen);
+        for (int64_t i = 0; i < zeros_per_col; ++i) v[(size_t)(order[(size_t)i] * cols + c)] = 0.0f;
+    }
+    set_values(t, op_detail::from_values(v, t->shape, Device::CPU));
+}
+// N(0, std / sqrt(2 * n_layers)): GPT-2's scaling for the projections that write into the residual stream,
+// which keeps the residual's variance from growing with depth
+inline void residual_normal_(const std::shared_ptr<Tensor>& t, int64_t n_layers, float std = 0.02f) {
+    normal_(t, 0.0f, std / std::sqrt(2.0f * (float)n_layers));
+}
 
 }  // namespace init
 
@@ -78,7 +157,8 @@ inline void eye_(const std::shared_ptr<Tensor>& t) {
 class Layer : public Module {
 public:
     virtual std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) = 0;
-    std::shared_ptr<Tensor> operator()(const std::shared_ptr<Tensor>& x) { return forward(x); }
+    // forward(x), then the module's hooks (see Module::register_forward_hook)
+    std::shared_ptr<Tensor> operator()(const std::shared_ptr<Tensor>& x) { return run_hooks(x, forward(x)); }
     void visit(ModuleVisitor&) override {}
 };
 
@@ -98,7 +178,11 @@ public:
     Sequential& add(std::shared_ptr<M> m) {
         Item item;
         item.module = m;
-        item.run = [m](const std::shared_ptr<Tensor>& x) { return m->forward(x); };
+        if constexpr (std::is_base_of_v<Layer, M>) {
+            item.run = [m](const std::shared_ptr<Tensor>& x) { return (*m)(x); };
+        } else {
+            item.run = [m](const std::shared_ptr<Tensor>& x) { return m->forward(x); };
+        }
         items_.push_back(std::move(item));
         return *this;
     }
@@ -149,6 +233,99 @@ private:
     std::vector<std::shared_ptr<M>> items_;
 };
 
+// Submodules by name, in insertion order: model.heads["cls"]
+template <typename M = Module>
+class ModuleDict : public Module {
+public:
+    template <typename T = M, typename... Args>
+    T& emplace(const std::string& name, Args&&... args) {
+        auto m = std::make_shared<T>(std::forward<Args>(args)...);
+        T& ref = *m;
+        insert(name, std::move(m));
+        return ref;
+    }
+    void insert(const std::string& name, std::shared_ptr<M> m) {
+        if (name.empty() || name.find('.') != std::string::npos) throw std::invalid_argument("ModuleDict: names must be non-empty and contain no '.'");
+        for (auto& [n, existing] : items_) {
+            if (n == name) {
+                existing = std::move(m);
+                return;
+            }
+        }
+        items_.emplace_back(name, std::move(m));
+    }
+    M& operator[](const std::string& name) { return at(name); }
+    M& at(const std::string& name) {
+        for (auto& [n, m] : items_) if (n == name) return *m;
+        throw std::out_of_range("ModuleDict: no module named '" + name + "'");
+    }
+    bool contains(const std::string& name) const {
+        for (auto& [n, m] : items_) if (n == name) return true;
+        return false;
+    }
+    size_t size() const { return items_.size(); }
+    std::vector<std::string> keys() const {
+        std::vector<std::string> out;
+        for (auto& [n, m] : items_) out.push_back(n);
+        return out;
+    }
+    auto begin() { return items_.begin(); }
+    auto end() { return items_.end(); }
+    void visit(ModuleVisitor& v) override {
+        for (auto& [n, m] : items_) v.module(n, *m);
+    }
+
+private:
+    std::vector<std::pair<std::string, std::shared_ptr<M>>> items_;
+};
+
+// Parameters held in a list ("0", "1", ...) or by name, for models with a varying number of them
+class ParameterList : public Module {
+public:
+    std::shared_ptr<Tensor>& append(std::shared_ptr<Tensor> p) {
+        p->requires_grad = true;
+        items_.push_back(std::move(p));
+        return items_.back();
+    }
+    std::shared_ptr<Tensor>& operator[](size_t i) { return items_.at(i); }
+    size_t size() const { return items_.size(); }
+    auto begin() { return items_.begin(); }
+    auto end() { return items_.end(); }
+    void visit(ModuleVisitor& v) override {
+        for (size_t i = 0; i < items_.size(); ++i) v.parameter(std::to_string(i), items_[i]);
+    }
+
+private:
+    std::vector<std::shared_ptr<Tensor>> items_;
+};
+class ParameterDict : public Module {
+public:
+    std::shared_ptr<Tensor>& insert(const std::string& name, std::shared_ptr<Tensor> p) {
+        if (name.empty() || name.find('.') != std::string::npos) throw std::invalid_argument("ParameterDict: names must be non-empty and contain no '.'");
+        p->requires_grad = true;
+        for (auto& [n, t] : items_) {
+            if (n == name) return t = std::move(p);
+        }
+        items_.emplace_back(name, std::move(p));
+        return items_.back().second;
+    }
+    std::shared_ptr<Tensor>& operator[](const std::string& name) {
+        for (auto& [n, t] : items_) if (n == name) return t;
+        throw std::out_of_range("ParameterDict: no parameter named '" + name + "'");
+    }
+    bool contains(const std::string& name) const {
+        for (auto& [n, t] : items_) if (n == name) return true;
+        return false;
+    }
+    size_t size() const { return items_.size(); }
+    void visit(ModuleVisitor& v) override {
+        for (auto& [n, t] : items_) v.parameter(n, t);
+    }
+
+private:
+    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> items_;
+};
+
 // ---------------------------------------------------------------------------------------------
 // Activations and reshaping
 // ---------------------------------------------------------------------------------------------
@@ -175,6 +352,60 @@ DG_ACTIVATION_LAYER(Hardsigmoid, hardsigmoid(x));
 DG_ACTIVATION_LAYER(Softsign, softsign(x));
 DG_ACTIVATION_LAYER(Tanhshrink, tanhshrink(x));
 #undef DG_ACTIVATION_LAYER
+
+// Activations with a setting
+class CELU : public Layer {
+public:
+    float alpha;
+    explicit CELU(float alpha = 1.0f) : alpha(alpha) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return celu(x, alpha); }
+};
+class Hardtanh : public Layer {
+public:
+    float lo, hi;
+    explicit Hardtanh(float lo = -1.0f, float hi = 1.0f) : lo(lo), hi(hi) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return hardtanh(x, lo, hi); }
+};
+class Softshrink : public Layer {
+public:
+    float lambda;
+    explicit Softshrink(float lambda = 0.5f) : lambda(lambda) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return softshrink(x, lambda); }
+};
+class Hardshrink : public Layer {
+public:
+    float lambda;
+    explicit Hardshrink(float lambda = 0.5f) : lambda(lambda) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return hardshrink(x, lambda); }
+};
+// x where x > limit, else value
+class Threshold : public Layer {
+public:
+    float limit, value;
+    Threshold(float limit, float value) : limit(limit), value(value) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return threshold(x, limit, value); }
+};
+class Softmin : public Layer {
+public:
+    int dim;
+    explicit Softmin(int dim = -1) : dim(dim) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return softmin(x, dim); }
+};
+// Leaky ReLU with a random slope in [lower, upper] per element while training, their mean in eval
+class RReLU : public Layer {
+public:
+    float lower, upper;
+    explicit RReLU(float lower = 1.0f / 8.0f, float upper = 1.0f / 3.0f) : lower(lower), upper(upper) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override {
+        if (!training_) return leaky_relu(x, 0.5f * (lower + upper));
+        std::shared_ptr<Tensor> slope;
+        {
+            NoGradGuard no_grad;
+            slope = uniform(x->shape, lower, upper, x->device);
+        }
+        return where(ge(x, 0.0f), x, mul(x, slope));
+    }
+};
 
 class LeakyReLU : public Layer {
 public:
@@ -435,6 +666,77 @@ public:
     explicit PixelShuffle(int64_t factor) : factor(factor) {}
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return pixel_shuffle(x, factor); }
 };
+class PixelUnshuffle : public Layer {
+public:
+    int64_t factor;
+    explicit PixelUnshuffle(int64_t factor) : factor(factor) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return pixel_unshuffle(x, factor); }
+};
+// Mixes channels across groups (ShuffleNet): [B, C, ...] with C = groups * k
+class ChannelShuffle : public Layer {
+public:
+    int64_t groups;
+    explicit ChannelShuffle(int64_t groups) : groups(groups) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override {
+        if (x->ndim() < 2 || x->shape[1] % groups != 0) throw std::invalid_argument("ChannelShuffle: channels must divide into the groups");
+        auto shape = x->shape;
+        std::vector<int64_t> split = {shape[0], groups, shape[1] / groups};
+        split.insert(split.end(), shape.begin() + 2, shape.end());
+        return reshape(contiguous(transpose(reshape(x, split), 1, 2)), shape);
+    }
+};
+// Sliding blocks to columns and back (torch.nn.Unfold / Fold)
+class Unfold : public Layer {
+public:
+    std::vector<int64_t> kernel, stride, padding, dilation;
+    explicit Unfold(std::vector<int64_t> kernel, std::vector<int64_t> stride = {1}, std::vector<int64_t> padding = {0}, std::vector<int64_t> dilation = {1})
+        : kernel(std::move(kernel)), stride(std::move(stride)), padding(std::move(padding)), dilation(std::move(dilation)) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return unfold(x, kernel, stride, padding, dilation); }
+};
+class Fold : public Layer {
+public:
+    std::vector<int64_t> output_size, kernel, stride, padding, dilation;
+    Fold(std::vector<int64_t> output_size, std::vector<int64_t> kernel, std::vector<int64_t> stride = {1}, std::vector<int64_t> padding = {0},
+         std::vector<int64_t> dilation = {1})
+        : output_size(std::move(output_size)), kernel(std::move(kernel)), stride(std::move(stride)), padding(std::move(padding)), dilation(std::move(dilation)) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override { return fold(x, output_size, kernel, stride, padding, dilation); }
+};
+// Linear whose input width is taken from its first input: LazyLinear(256) maps [..., any] to [..., 256].
+// Parameters exist only after the first forward, so create the optimizer after it.
+class LazyLinear : public Layer {
+public:
+    int64_t out_features;
+    bool use_bias;
+    std::unique_ptr<Linear> linear_;
+    explicit LazyLinear(int64_t out_features, bool use_bias = true) : out_features(out_features), use_bias(use_bias) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) override {
+        if (!linear_) {
+            linear_ = std::make_unique<Linear>((int)x->shape.back(), (int)out_features, 0.0f, use_bias);
+            if (x->device != Device::CPU) linear_->to(x->device);
+        }
+        return linear_->forward(x);
+    }
+    bool initialized() const { return linear_ != nullptr; }
+    void visit(ModuleVisitor& v) override {
+        if (linear_) linear_->visit(v);
+    }
+};
+class CosineSimilarity : public Module {
+public:
+    int dim;
+    float eps;
+    explicit CosineSimilarity(int dim = 1, float eps = 1e-8f) : dim(dim), eps(eps) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& a, const std::shared_ptr<Tensor>& b) { return cosine_similarity(a, b, dim, eps); }
+    void visit(ModuleVisitor&) override {}
+};
+class PairwiseDistance : public Module {
+public:
+    float p, eps;
+    explicit PairwiseDistance(float p = 2.0f, float eps = 1e-6f) : p(p), eps(eps) {}
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& a, const std::shared_ptr<Tensor>& b) { return pairwise_distance(a, b, p, eps); }
+    void visit(ModuleVisitor&) override {}
+};
+
 // Padding amounts in pad()'s order
 class Pad : public Layer {
 public:

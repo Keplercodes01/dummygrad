@@ -14,6 +14,8 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
+#include <cmath>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -91,6 +93,154 @@ public:
     virtual Batch get(int64_t i) const = 0;
 };
 
+// Samples held in tensors along their first dimension (torch.utils.data.TensorDataset)
+class TensorDataset : public Dataset {
+public:
+    TensorDataset(const std::shared_ptr<Tensor>& inputs, const std::shared_ptr<Tensor>& targets = nullptr)
+        : x_(inputs), y_(targets ? std::optional<data_detail::Rows>(data_detail::Rows(targets)) : std::nullopt), n_(inputs->shape.at(0)) {
+        if (targets && targets->shape.at(0) != n_) throw std::invalid_argument("TensorDataset: inputs and targets differ in length");
+    }
+    int64_t size() const override { return n_; }
+    Batch get(int64_t i) const override {
+        auto drop = [](std::shared_ptr<Tensor> t) {
+            std::vector<int64_t> shape(t->shape.begin() + 1, t->shape.end());
+            return t->reshape(shape);
+        };
+        return Batch{drop(x_.gather(&i, 1)), y_ ? drop(y_->gather(&i, 1)) : nullptr};
+    }
+
+private:
+    data_detail::Rows x_;
+    std::optional<data_detail::Rows> y_;
+    int64_t n_;
+};
+
+// The samples of another dataset at the given positions
+class Subset : public Dataset {
+public:
+    Subset(std::shared_ptr<const Dataset> base, std::vector<int64_t> indices) : base_(std::move(base)), indices_(std::move(indices)) {
+        for (int64_t i : indices_) {
+            if (i < 0 || i >= base_->size()) throw std::out_of_range("Subset: index out of range");
+        }
+    }
+    int64_t size() const override { return (int64_t)indices_.size(); }
+    Batch get(int64_t i) const override { return base_->get(indices_.at((size_t)i)); }
+    const std::vector<int64_t>& indices() const { return indices_; }
+
+private:
+    std::shared_ptr<const Dataset> base_;
+    std::vector<int64_t> indices_;
+};
+
+// Datasets one after another
+class ConcatDataset : public Dataset {
+public:
+    explicit ConcatDataset(std::vector<std::shared_ptr<const Dataset>> parts) : parts_(std::move(parts)) {
+        int64_t total = 0;
+        for (const auto& p : parts_) ends_.push_back(total += p->size());
+    }
+    int64_t size() const override { return ends_.empty() ? 0 : ends_.back(); }
+    Batch get(int64_t i) const override {
+        if (i < 0 || i >= size()) throw std::out_of_range("ConcatDataset: index out of range");
+        size_t k = (size_t)(std::upper_bound(ends_.begin(), ends_.end(), i) - ends_.begin());
+        return parts_[k]->get(i - (k == 0 ? 0 : ends_[k - 1]));
+    }
+
+private:
+    std::vector<std::shared_ptr<const Dataset>> parts_;
+    std::vector<int64_t> ends_;
+};
+
+// Splits a dataset at random into parts of the given lengths (fractions summing to 1 also work),
+// reproducibly from seed
+inline std::vector<std::shared_ptr<Subset>> random_split(const std::shared_ptr<const Dataset>& dataset, std::vector<double> lengths, uint64_t seed = 0) {
+    int64_t n = dataset->size();
+    double total = 0.0;
+    for (double l : lengths) total += l;
+    std::vector<int64_t> counts;
+    if (std::fabs(total - 1.0) < 1e-6 && n != 1) {
+        int64_t used = 0;
+        for (double l : lengths) {
+            counts.push_back((int64_t)std::floor(l * (double)n));
+            used += counts.back();
+        }
+        for (size_t i = 0; used < n; i = (i + 1) % counts.size(), ++used) ++counts[i];  // remainder round-robin, as PyTorch
+    } else {
+        for (double l : lengths) counts.push_back((int64_t)l);
+        if (std::accumulate(counts.begin(), counts.end(), int64_t(0)) != n) throw std::invalid_argument("random_split: lengths must add up to the dataset's size");
+    }
+    std::vector<int64_t> order((size_t)n);
+    std::iota(order.begin(), order.end(), int64_t(0));
+    std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL + 1);
+    std::shuffle(order.begin(), order.end(), rng);
+    std::vector<std::shared_ptr<Subset>> out;
+    int64_t start = 0;
+    for (int64_t c : counts) {
+        out.push_back(std::make_shared<Subset>(dataset, std::vector<int64_t>(order.begin() + start, order.begin() + start + c)));
+        start += c;
+    }
+    return out;
+}
+
+// The order in which a DataLoader visits samples: num_samples and the epoch in, sample positions out
+// (repeats and omissions allowed). See DataLoader::set_sampler.
+using Sampler = std::function<std::vector<int64_t>(int64_t num_samples, int64_t epoch)>;
+
+namespace samplers {
+inline Sampler sequential() {
+    return [](int64_t n, int64_t) {
+        std::vector<int64_t> v((size_t)n);
+        std::iota(v.begin(), v.end(), int64_t(0));
+        return v;
+    };
+}
+inline Sampler random(uint64_t seed = 0) {
+    return [seed](int64_t n, int64_t epoch) {
+        std::vector<int64_t> v((size_t)n);
+        std::iota(v.begin(), v.end(), int64_t(0));
+        std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL + (uint64_t)epoch);
+        std::shuffle(v.begin(), v.end(), rng);
+        return v;
+    };
+}
+// draws samples with probability proportional to weights (one per sample): class balancing
+inline Sampler weighted(std::vector<double> weights, int64_t draws, bool replacement = true, uint64_t seed = 0) {
+    return [weights, draws, replacement, seed](int64_t n, int64_t epoch) {
+        if ((int64_t)weights.size() != n) throw std::invalid_argument("samplers::weighted: one weight per sample");
+        std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL + (uint64_t)epoch);
+        std::vector<int64_t> out;
+        if (replacement) {
+            std::discrete_distribution<int64_t> pick(weights.begin(), weights.end());
+            for (int64_t i = 0; i < draws; ++i) out.push_back(pick(rng));
+        } else {
+            // Efraimidis-Spirakis: the draws largest keys u^(1/w)
+            if (draws > n) throw std::invalid_argument("samplers::weighted: more draws than samples without replacement");
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            std::vector<std::pair<double, int64_t>> keys;
+            for (int64_t i = 0; i < n; ++i) keys.emplace_back(weights[(size_t)i] > 0 ? std::log(u(rng)) / weights[(size_t)i] : -1e300, i);
+            std::partial_sort(keys.begin(), keys.begin() + draws, keys.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (int64_t i = 0; i < draws; ++i) out.push_back(keys[(size_t)i].second);
+        }
+        return out;
+    };
+}
+// This process's share of the samples when world processes train together: the same shuffle on every
+// rank (padded by repeating so all ranks see the same count), then every world-th sample from rank
+inline Sampler distributed(int rank, int world, bool shuffle = true, uint64_t seed = 0, bool drop_last = false) {
+    if (world < 1 || rank < 0 || rank >= world) throw std::invalid_argument("samplers::distributed: needs 0 <= rank < world");
+    return [=](int64_t n, int64_t epoch) {
+        std::vector<int64_t> order = shuffle ? random(seed)(n, epoch) : sequential()(n, epoch);
+        int64_t per = drop_last ? n / world : (n + world - 1) / world;
+        int64_t total = per * world;
+        for (int64_t i = 0; (int64_t)order.size() < total && n > 0; ++i) order.push_back(order[(size_t)(i % n)]);
+        order.resize((size_t)total);
+        std::vector<int64_t> mine;
+        for (int64_t i = rank; i < total; i += world) mine.push_back(order[(size_t)i]);
+        return mine;
+    };
+}
+}  // namespace samplers
+
 // Mini-batches along the first dimension of `inputs` (and `targets`), or of a Dataset. Shuffling is a
 // deterministic function of (seed, epoch), so a resumed run sees the same order.
 //
@@ -152,9 +302,25 @@ public:
         return drop_last_ ? n / batch_size_ : (n + batch_size_ - 1) / batch_size_;
     }
 
+    // Visits samples in the sampler's order instead (see samplers::): weighted draws, a distributed
+    // shard, a curriculum. Shuffling is then the sampler's business.
+    void set_sampler(Sampler sampler) {
+        sampler_ = std::move(sampler);
+        set_epoch(epoch_);
+    }
+
     // Reorders the samples for this epoch (a no-op without shuffling).
     void set_epoch(int64_t epoch) {
-        auto order = std::make_shared<std::vector<int64_t>>(order_->size());
+        epoch_ = epoch;
+        if (sampler_) {
+            auto order = std::make_shared<std::vector<int64_t>>(sampler_(num_samples_, epoch));
+            for (int64_t i : *order) {
+                if (i < 0 || i >= num_samples_) throw std::out_of_range("DataLoader: the sampler returned a position out of range");
+            }
+            order_ = order;
+            return;
+        }
+        auto order = std::make_shared<std::vector<int64_t>>((size_t)num_samples_);
         std::iota(order->begin(), order->end(), int64_t(0));
         if (shuffle_) {
             std::mt19937_64 rng(seed_ * 0x9E3779B97F4A7C15ULL + (uint64_t)epoch);
@@ -208,6 +374,7 @@ public:
 private:
     void start(int64_t samples) {
         if (batch_size_ <= 0) throw std::invalid_argument("DataLoader: batch_size must be positive");
+        num_samples_ = samples;
         order_ = std::make_shared<std::vector<int64_t>>((size_t)samples);
         set_epoch(0);
     }
@@ -226,6 +393,8 @@ private:
     bool drop_last_;
     Device device_;
     int workers_ = 0, ahead_ = 4;
+    int64_t num_samples_ = 0, epoch_ = 0;
+    Sampler sampler_;
 };
 
 // A stream of token ids for language modelling, sampled as windows where the targets are the

@@ -109,7 +109,7 @@ jobs:
         working-directory: build
         run: |
           status=0
-          for t in test_engine test_research test_models; do
+          for t in test_engine test_research test_models test_parity test_rl; do
             echo "== $t"
             ./$t 2>&1 | tee $t.log
             [ "${PIPESTATUS[0]}" = 0 ] || status=1

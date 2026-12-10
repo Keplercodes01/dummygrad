@@ -6,6 +6,8 @@
 //   o.max_new_tokens = 100;
 //   o.temperature = 0.8f;
 //   o.top_p = 0.95f;
+//   o.stop_sequences = {tok.encode("\n\n")};       // also: penalties, no_repeat_ngram_size, logit_bias,
+//                                                  // logits_processor (constrained decoding)
 //   auto ids = generate(model, prompt, o);          // [batch, time + up to 100]
 //
 //   auto best = beam_search(model, prompt, {});     // the most likely continuations
@@ -33,6 +35,20 @@ struct GenerateOptions {
     int64_t pad = 0;                  // fills rows after their end
     // Called with every step's tokens, one per row (pad for rows that have ended); false stops
     std::function<bool(const std::vector<int64_t>&)> on_tokens;
+
+    // OpenAI-style penalties on the generated tokens (not the prompt): logit -= frequency_penalty * count
+    // + presence_penalty * (count > 0)
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    // No n-gram of this size appears twice in a row (prompt included); 0: off
+    int64_t no_repeat_ngram_size = 0;
+    // Added to the logits of these tokens at every step (-inf bans a token)
+    std::vector<std::pair<int64_t, float>> logit_bias;
+    // A row ends once its generated tokens end with any of these sequences (which stay in the output)
+    std::vector<std::vector<int64_t>> stop_sequences;
+    // Last word on the logits of every row and step, after the options above and before sampling:
+    // (row, tokens so far including the prompt, logits [vocab]), e.g. for grammar-constrained decoding
+    std::function<void(int64_t, const std::vector<int64_t>&, std::vector<float>&)> logits_processor;
 };
 
 namespace generate_detail {
@@ -89,10 +105,20 @@ inline TensorPtr id_column(const std::vector<int64_t>& ids, Device device) {
     return op_detail::from_values(f, {(int64_t)ids.size(), 1}, device);
 }
 
+// Whether the tokens after `start` (the generated ones) end with one of the stop sequences
+inline bool hits_stop(const std::vector<int64_t>& row, size_t start, const GenerateOptions& o) {
+    for (const auto& stop : o.stop_sequences) {
+        if (!stop.empty() && stop.size() <= row.size() - start && std::equal(stop.begin(), stop.end(), row.end() - (std::ptrdiff_t)stop.size())) return true;
+    }
+    return false;
+}
 }  // namespace generate_detail
 
 // Draws a token from one row of logits. u is uniform on [0, 1); seen lists the tokens to penalize.
-inline int64_t sample_logits(const float* logits, int64_t vocab, const GenerateOptions& o, const std::vector<int64_t>& seen, double u) {
+// prompt_len says where the generated tokens in seen start (for the frequency / presence penalties), row
+// which row this is (for logits_processor).
+inline int64_t sample_logits(const float* logits, int64_t vocab, const GenerateOptions& o, const std::vector<int64_t>& seen, double u,
+                             int64_t prompt_len = 0, int64_t row = 0) {
     // Written so that NaN options fail too
     if (!(o.temperature >= 0.0f) || !(o.repetition_penalty > 0.0f)) throw std::invalid_argument("generate: temperature must be >= 0 and repetition_penalty > 0");
     if (!(o.min_p >= 0.0f && o.min_p <= 1.0f) || !(o.top_p >= 0.0f && o.top_p <= 1.0f) || o.top_k < 0) {
@@ -108,7 +134,35 @@ inline int64_t sample_logits(const float* logits, int64_t vocab, const GenerateO
             l[(size_t)t] = l[(size_t)t] > 0.0f ? l[(size_t)t] / o.repetition_penalty : l[(size_t)t] * o.repetition_penalty;
         }
     }
-    generate_detail::check_logits(l.data(), vocab, "generate");  // after the penalty, which can overflow
+    if (o.frequency_penalty != 0.0f || o.presence_penalty != 0.0f) {
+        std::vector<int64_t> count((size_t)vocab, 0);
+        for (size_t i = (size_t)std::max<int64_t>(0, prompt_len); i < seen.size(); ++i) {
+            if (seen[i] >= 0 && seen[i] < vocab) count[(size_t)seen[i]]++;
+        }
+        for (int64_t t = 0; t < vocab; ++t) {
+            if (count[(size_t)t] > 0) l[(size_t)t] -= o.frequency_penalty * (float)count[(size_t)t] + o.presence_penalty;
+        }
+    }
+    for (const auto& [t, bias] : o.logit_bias) {
+        if (t < 0 || t >= vocab) throw std::out_of_range("generate: logit_bias token out of range");
+        l[(size_t)t] += bias;
+    }
+    if (o.no_repeat_ngram_size > 0 && (int64_t)seen.size() + 1 >= o.no_repeat_ngram_size) {
+        // Ban every token that would complete an n-gram already present: earlier n-grams whose first n - 1
+        // tokens equal the last n - 1 tokens of the row
+        int64_t n = o.no_repeat_ngram_size, len = (int64_t)seen.size();
+        for (int64_t start = 0; start + n <= len; ++start) {
+            bool match = true;
+            for (int64_t j = 0; j < n - 1 && match; ++j) match = seen[(size_t)(start + j)] == seen[(size_t)(len - n + 1 + j)];
+            int64_t banned = seen[(size_t)(start + n - 1)];
+            if (match && banned >= 0 && banned < vocab) l[(size_t)banned] = -std::numeric_limits<float>::infinity();
+        }
+    }
+    if (o.logits_processor) {
+        o.logits_processor(row, seen, l);
+        if ((int64_t)l.size() != vocab) throw std::logic_error("generate: logits_processor changed the vocabulary size");
+    }
+    generate_detail::check_logits(l.data(), vocab, "generate");  // after the penalties, which can overflow
     if (o.temperature == 0.0f || o.top_k == 1) return (int64_t)(std::max_element(l.begin(), l.end()) - l.begin());
 
     // Candidates: (probability, token), the most likely ones when top_k asks for them
@@ -182,13 +236,19 @@ std::shared_ptr<Tensor> generate(Model& model, const std::shared_ptr<Tensor>& pr
         int64_t vocab = (int64_t)logits.size() / B;
         auto u = rand({B})->to_vector();
         std::vector<int64_t> tokens((size_t)B, o.pad);
+        auto ended_before = ended;  // rows that get pad this step
         for (int64_t b = 0; b < B; ++b) {
             if (ended[(size_t)b]) continue;
-            int64_t t = sample_logits(logits.data() + b * vocab, vocab, o, rows[(size_t)b], (double)u[(size_t)b]);
+            int64_t t = sample_logits(logits.data() + b * vocab, vocab, o, rows[(size_t)b], (double)u[(size_t)b], T, b);
             tokens[(size_t)b] = t;
             ended[(size_t)b] = std::find(o.eos.begin(), o.eos.end(), t) != o.eos.end();
         }
-        for (int64_t b = 0; b < B; ++b) rows[(size_t)b].push_back(tokens[(size_t)b]);
+        for (int64_t b = 0; b < B; ++b) {
+            auto& r = rows[(size_t)b];
+            r.push_back(tokens[(size_t)b]);
+            if (ended_before[(size_t)b] || ended[(size_t)b]) continue;
+            if (generate_detail::hits_stop(r, (size_t)T, o)) ended[(size_t)b] = 1;
+        }
         bool more = !o.on_tokens || o.on_tokens(tokens);
         if (!more || std::all_of(ended.begin(), ended.end(), [](char e) { return e != 0; })) break;
         if (step + 1 < steps) next = generate_detail::id_column(tokens, device);
@@ -196,6 +256,75 @@ std::shared_ptr<Tensor> generate(Model& model, const std::shared_ptr<Tensor>& pr
     std::vector<float> out;
     for (const auto& r : rows) out.insert(out.end(), r.begin(), r.end());
     return op_detail::from_values(out, {B, (int64_t)rows[0].size()}, prompt->device);
+}
+
+// Prompts of different lengths in one batch: each is left-padded to the longest and the padding is masked out
+// of attention, so every row comes out as it would alone (up to rounding). Returns each prompt followed by its
+// generated tokens, without padding; rows that end early are shorter. Draws follow manual_seed.
+//
+// Needs a model whose forward_cached takes an attention mask and whose positions come from RoPE alone:
+// ModernTransformer and the models loaded into it. (GPT's learned positions would shift with the padding.)
+template <typename Model>
+std::vector<std::vector<int64_t>> generate_batch(Model& model, const std::vector<std::vector<int64_t>>& prompts, const GenerateOptions& o = {}) {
+    if (prompts.empty()) return {};
+    generate_detail::InferenceScope<Model> scope(model);
+    int64_t B = (int64_t)prompts.size(), L = 0;
+    for (const auto& p : prompts) {
+        if (p.empty()) throw std::invalid_argument("generate_batch: every prompt needs at least one token");
+        L = std::max<int64_t>(L, (int64_t)p.size());
+    }
+    int64_t steps = generate_detail::room_for(model, L, o.max_new_tokens, "generate_batch");
+    Device device = model.token_emb.weight->device;
+    const float masked = -1e9f;
+
+    std::vector<int64_t> pad((size_t)B);
+    std::vector<float> ids((size_t)(B * L));
+    for (int64_t b = 0; b < B; ++b) {
+        pad[(size_t)b] = L - (int64_t)prompts[(size_t)b].size();
+        for (int64_t t = 0; t < L; ++t) ids[(size_t)(b * L + t)] = t < pad[(size_t)b] ? (float)o.pad : (float)prompts[(size_t)b][(size_t)(t - pad[(size_t)b])];
+    }
+    // Prefill: causal, padding hidden. A padding query sees only itself, so no row of the softmax is empty.
+    std::vector<float> prefill((size_t)(B * L * L), 0.0f);
+    for (int64_t b = 0; b < B; ++b)
+        for (int64_t i = 0; i < L; ++i)
+            for (int64_t j = 0; j < L; ++j) {
+                bool visible = j <= i && (j >= pad[(size_t)b] || j == i);
+                if (!visible) prefill[(size_t)((b * L + i) * L + j)] = masked;
+            }
+
+    std::vector<std::vector<int64_t>> rows = prompts;  // real tokens only
+    std::vector<char> ended((size_t)B, 0);
+    std::vector<KVCache> caches(model.blocks.size());
+    for (auto& c : caches) c.reserve = L + steps;
+    auto next = op_detail::from_values(ids, {B, L}, device);
+    auto mask = op_detail::from_values(prefill, {B, 1, L, L}, device);
+    for (int64_t step = 0; step < steps; ++step) {
+        auto logits = model.forward_cached(next, caches, true, mask)->to_vector();  // [B, 1, vocab]
+        int64_t vocab = (int64_t)logits.size() / B;
+        auto u = rand({B})->to_vector();
+        std::vector<int64_t> tokens((size_t)B, o.pad);
+        for (int64_t b = 0; b < B; ++b) {
+            if (ended[(size_t)b]) continue;
+            auto& row = rows[(size_t)b];
+            size_t start = prompts[(size_t)b].size();
+            int64_t t = sample_logits(logits.data() + b * vocab, vocab, o, row, (double)u[(size_t)b], (int64_t)start, b);
+            tokens[(size_t)b] = t;
+            row.push_back(t);
+            ended[(size_t)b] = std::find(o.eos.begin(), o.eos.end(), t) != o.eos.end() || generate_detail::hits_stop(row, start, o);
+        }
+        bool more = !o.on_tokens || o.on_tokens(tokens);
+        if (!more || std::all_of(ended.begin(), ended.end(), [](char e) { return e != 0; })) break;
+        if (step + 1 < steps) {
+            next = generate_detail::id_column(tokens, device);
+            // One new query per row; it sees every key but the padding
+            int64_t n = L + step + 1;
+            std::vector<float> m((size_t)(B * n), 0.0f);
+            for (int64_t b = 0; b < B; ++b)
+                for (int64_t j = 0; j < pad[(size_t)b]; ++j) m[(size_t)(b * n + j)] = masked;
+            mask = op_detail::from_values(m, {B, 1, 1, n}, device);
+        }
+    }
+    return rows;
 }
 
 struct BeamSearchOptions {
@@ -288,4 +417,136 @@ std::vector<BeamResult> beam_search(Model& model, const std::shared_ptr<Tensor>&
     std::sort(finished.begin(), finished.end(), by_score);
     if ((int)finished.size() > o.num_beams) finished.resize((size_t)o.num_beams);
     return finished;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Speculative decoding (Leviathan et al., 2023; Chen et al., 2023): a small draft model proposes k tokens,
+// the target model checks all of them in one forward pass. Accepted tokens cost one target pass for
+// several tokens, and the output follows exactly the target's distribution (at temperature 0, exactly
+// its greedy output). Both models must share the vocabulary.
+// ---------------------------------------------------------------------------------------------
+
+struct SpeculativeOptions {
+    int64_t max_new_tokens = 64;
+    int64_t draft_tokens = 4;      // k: tokens proposed per round
+    float temperature = 1.0f;      // 0: greedy
+    std::vector<int64_t> eos;
+};
+struct SpeculativeStats {
+    int64_t proposed = 0, accepted = 0, target_passes = 0;
+    double acceptance() const { return proposed ? (double)accepted / (double)proposed : 0.0; }
+};
+
+namespace generate_detail {
+// Probabilities of one row of logits at a temperature (a one-hot argmax at 0)
+inline std::vector<double> token_probs(const float* l, int64_t vocab, float temperature) {
+    check_logits(l, vocab, "speculative_generate");
+    std::vector<double> p((size_t)vocab, 0.0);
+    if (temperature == 0.0f) {
+        p[(size_t)(std::max_element(l, l + vocab) - l)] = 1.0;
+        return p;
+    }
+    double top = *std::max_element(l, l + vocab), total = 0.0;
+    for (int64_t t = 0; t < vocab; ++t) total += p[(size_t)t] = std::exp(((double)l[t] - top) / (double)temperature);
+    for (auto& v : p) v /= total;
+    return p;
+}
+inline int64_t draw(const std::vector<double>& p, double u) {
+    double sum = 0.0;
+    for (size_t t = 0; t < p.size(); ++t) {
+        sum += p[t];
+        if (u * 1.0 < sum) return (int64_t)t;
+    }
+    for (size_t t = p.size(); t-- > 0;) {
+        if (p[t] > 0.0) return (int64_t)t;
+    }
+    return 0;
+}
+}  // namespace generate_detail
+
+// prompt ([time] or [1, time]) followed by up to max_new_tokens tokens. One sequence at a time.
+template <typename Target, typename Draft>
+std::shared_ptr<Tensor> speculative_generate(Target& target, Draft& draft, const std::shared_ptr<Tensor>& prompt_in, const SpeculativeOptions& o = {},
+                                             SpeculativeStats* stats = nullptr) {
+    auto prompt = generate_detail::as_batch(prompt_in, "speculative_generate");
+    if (prompt->shape[0] != 1) throw std::invalid_argument("speculative_generate: one sequence at a time");
+    if (o.draft_tokens < 1 || !(o.temperature >= 0.0f)) throw std::invalid_argument("speculative_generate: draft_tokens >= 1 and temperature >= 0 are needed");
+    generate_detail::InferenceScope<Target> target_scope(target);
+    generate_detail::InferenceScope<Draft> draft_scope(draft);
+    int64_t T = prompt->shape[1];
+    int64_t limit = std::min<int64_t>(T + o.max_new_tokens, std::min<int64_t>(target.max_seq_len, draft.max_seq_len));
+    if (T > limit) throw std::invalid_argument("speculative_generate: the prompt is longer than the models take");
+    auto tokens = generate_detail::host_ids(prompt);
+    std::vector<KVCache> tc(target.blocks.size()), dc(draft.blocks.size());
+    for (auto& c : tc) c.reserve = limit + o.draft_tokens + 1;
+    for (auto& c : dc) c.reserve = limit + o.draft_tokens + 1;
+    Device td = target.token_emb.weight->device, dd = draft.token_emb.weight->device;
+    auto ids = [](const std::vector<int64_t>& v, int64_t from, Device device) {
+        std::vector<float> f(v.begin() + from, v.end());
+        return op_detail::from_values(f, {1, (int64_t)f.size()}, device);
+    };
+    SpeculativeStats local;
+    auto ended = [&] { return !tokens.empty() && std::find(o.eos.begin(), o.eos.end(), tokens.back()) != o.eos.end() && (int64_t)tokens.size() > T; };
+    while ((int64_t)tokens.size() < limit && !ended()) {
+        int64_t n0 = (int64_t)tokens.size();
+        int64_t k = std::min<int64_t>(o.draft_tokens, limit - n0);
+        // Draft k tokens, keeping each one's distribution
+        std::vector<int64_t> proposal;
+        std::vector<std::vector<double>> q;
+        auto u = rand({2 * k + 1})->to_vector();
+        int64_t dlen = dc.empty() ? 0 : dc[0].length;
+        auto feed = ids(tokens, dlen, dd);
+        for (int64_t j = 0; j < k; ++j) {
+            auto logits = draft.forward_cached(feed, dc)->to_vector();
+            q.push_back(generate_detail::token_probs(logits.data(), (int64_t)logits.size(), o.temperature));
+            proposal.push_back(generate_detail::draw(q.back(), (double)u[(size_t)j]));
+            if (j + 1 < k) feed = op_detail::from_values({(float)proposal.back()}, {1, 1}, dd);
+        }
+        // Score them all with one target pass
+        int64_t tlen = tc.empty() ? 0 : tc[0].length;
+        auto check = tokens;
+        check.insert(check.end(), proposal.begin(), proposal.end());
+        auto all = target.forward_cached(ids(check, tlen, td), tc, false)->to_vector();  // [1, pending + k, vocab]
+        int64_t pending = (int64_t)check.size() - tlen, vocab = (int64_t)all.size() / pending;
+        auto p_at = [&](int64_t j) {  // the target's distribution for the token after check[n0 - 1 + j]
+            return generate_detail::token_probs(all.data() + (pending - k - 1 + j) * vocab, vocab, o.temperature);
+        };
+        local.target_passes++;
+        local.proposed += k;
+        int64_t accepted = 0;
+        int64_t extra = -1;
+        for (int64_t j = 0; j < k; ++j) {
+            auto p = p_at(j);
+            int64_t d = proposal[(size_t)j];
+            double ratio = q[(size_t)j][(size_t)d] > 0.0 ? p[(size_t)d] / q[(size_t)j][(size_t)d] : 0.0;
+            if ((double)u[(size_t)(k + j)] < std::min(1.0, ratio)) {
+                ++accepted;
+                if (std::find(o.eos.begin(), o.eos.end(), d) != o.eos.end()) break;
+                continue;
+            }
+            // Rejected: draw from the part of p that q under-covers
+            std::vector<double> rest((size_t)vocab);
+            double total = 0.0;
+            for (int64_t t = 0; t < vocab; ++t) total += rest[(size_t)t] = std::max(0.0, p[(size_t)t] - q[(size_t)j][(size_t)t]);
+            if (total > 0.0) {
+                for (auto& v : rest) v /= total;
+            } else {
+                rest = p;
+            }
+            extra = generate_detail::draw(rest, (double)u[(size_t)(2 * k)]);
+            break;
+        }
+        local.accepted += accepted;
+        tokens.insert(tokens.end(), proposal.begin(), proposal.begin() + accepted);
+        bool stopped = accepted > 0 && std::find(o.eos.begin(), o.eos.end(), tokens.back()) != o.eos.end();
+        if (extra < 0 && accepted == k && !stopped) extra = generate_detail::draw(p_at(k), (double)u[(size_t)(2 * k)]);  // a bonus token
+        // Caches keep exactly the tokens now settled, except the newest
+        for (auto& c : tc) c.truncate(std::min<int64_t>(c.length, (int64_t)tokens.size()));
+        for (auto& c : dc) c.truncate(std::min<int64_t>(c.length, (int64_t)tokens.size()));
+        if (extra >= 0 && (int64_t)tokens.size() < limit) tokens.push_back(extra);
+    }
+    if ((int64_t)tokens.size() > limit) tokens.resize((size_t)limit);
+    if (stats) *stats = local;
+    std::vector<float> out(tokens.begin(), tokens.end());
+    return op_detail::from_values(out, {1, (int64_t)out.size()}, prompt->device);
 }

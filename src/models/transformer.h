@@ -21,7 +21,7 @@ public:
 
     std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& x) {
         auto h = gelu(fc1.forward_autocast(x));
-        return fc2.forward(h);
+        return run_hooks(x, fc2.forward(h));
     }
 
     void visit(ModuleVisitor& v) override {
@@ -51,7 +51,7 @@ public:
         // Pre-LN Residual Connection 2: x = x + FFN(LN2(x))
         auto norm2 = ln2.forward(x1);
         auto ffn_out = ffn.forward(norm2);
-        return add(x1, ffn_out);
+        return run_hooks(x, add(x1, ffn_out));
     }
 
     void visit(ModuleVisitor& v) override {
@@ -232,7 +232,7 @@ public:
         // Pre-RMSNorm Residual Connection 2: x = x + SwiGLU(RMSNorm2(x1))
         auto h2 = rms2.forward(x1);
         auto ffn_out = ffn.forward(h2);
-        return add(x1, ffn_out);
+        return run_hooks(x, add(x1, ffn_out));
     }
 
     void visit(ModuleVisitor& v) override {
@@ -351,13 +351,17 @@ public:
 
     // Logits of new tokens [batch, time] that follow the ones in the caches (one cache per block; an empty
     // vector starts a new sequence). last_only computes just the last position's logits. Inference only.
-    std::shared_ptr<Tensor> forward_cached(const std::shared_ptr<Tensor>& input_ids, std::vector<KVCache>& caches, bool last_only = true) {
+    // mask: an additive attention mask [batch, 1, time, cached + time] replacing the causal one (it must then
+    // be causal itself), e.g. to hide left padding (generate_batch). Positions come from RoPE alone, so
+    // shifting a row by its padding leaves every query-key distance, and so its attention, unchanged.
+    std::shared_ptr<Tensor> forward_cached(const std::shared_ptr<Tensor>& input_ids, std::vector<KVCache>& caches, bool last_only = true,
+                                           const std::shared_ptr<Tensor>& mask = nullptr) {
         if (!input_ids || input_ids->ndim() != 2) throw std::invalid_argument("ModernTransformer::forward_cached: input_ids must be [batch, time]");
         if (caches.empty()) caches.resize(blocks.size());
         if (caches.size() != blocks.size()) throw std::invalid_argument("ModernTransformer::forward_cached: one cache per block is needed");
         int64_t T = input_ids->shape[1];
         auto x = token_emb.forward(input_ids);
-        for (size_t i = 0; i < blocks.size(); ++i) x = blocks[i]->forward(x, nullptr, cos_freqs, sin_freqs, 0, &caches[i]);
+        for (size_t i = 0; i < blocks.size(); ++i) x = blocks[i]->forward(x, mask, cos_freqs, sin_freqs, 0, &caches[i]);
         if (last_only && T > 1) x = contiguous(narrow(x, 1, T - 1, 1));
         return matmul_nt(rms_f.forward(x), output_matrix());
     }

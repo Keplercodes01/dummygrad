@@ -411,8 +411,60 @@ optim::OneCycleLR schedule(0.02f, total_steps);
 | Autograd | `grad`, `create_graph`, `jacobian`, `hessian`, `hvp`, `vjp`, `jvp`, hooks, `retain_grad`, `checkpoint`, `custom_function`, anomaly detection, in-place-modification checks |
 | Ops | elementwise, broadcasting, views, indexing and scatter, reductions, sorting, `einsum`, convolutions, pooling, resampling, losses including CTC |
 | Layers | containers, convolutions, normalizations, dropout, recurrent, attention, transformers, pooling, embeddings |
-| Optimizers | SGD, Adam(W), AMSGrad, NAdam, RAdam, Adamax, Adagrad, Adadelta, RMSprop, Rprop, LBFGS, Lion, Muon, Adafactor; 12 schedules; EMA, SWA |
+| Optimizers | SGD, Adam(W), AMSGrad, NAdam, RAdam, Adamax, Adagrad, Adadelta, RMSprop, Rprop, LBFGS, Lion, Muon, Adafactor, LAMB, LARS, Adan, AdEMAMix, Sophia, schedule-free AdamW, Shampoo, SOAP; 15 schedules; EMA, SWA, SAM |
 | Numerics | `linalg`, `fft`, `distributions`, reproducible counter-based random numbers |
+| Modules | forward and gradient hooks, `named_modules`, `get_submodule`, `functional_call`, `vmap`, per-sample gradients, pruning, int8 / NF4 quantization |
+| Objectives | DPO, IPO, SimPO, PPO, GRPO, KL estimators, InfoNCE, CLIP, distillation, diffusion (DDPM / DDIM) |
+| Reinforcement learning | environments and vector environments, GAE, rollout and (prioritized) replay buffers, target updates, PPO / DQN / SAC losses; GRPO rollouts and losses, reward models (`rl.h`) |
+| Interpretability | activation caching, patching and ablation, sparse autoencoders, logit lens, linear probes |
+
+#### Training, alignment and interpretability
+
+```cpp
+// A training loop with accumulation, autocast, clipping, a schedule, eval, early stopping, TensorBoard
+// and resumable checkpoints
+TrainerConfig cfg;
+cfg.max_steps = 2000; cfg.grad_accum = 4; cfg.autocast = DType::Float16;
+cfg.checkpoint_path = "run/ckpt.safetensors"; cfg.log_dir = "run/logs"; cfg.resume = true;
+Trainer<optim::AdamW> trainer(model, opt, cfg, std::make_shared<optim::WarmupCosineLR>(3e-4f, 100, 2000));
+trainer.fit([&](int64_t step, int64_t micro) { auto b = loader.next(); return model.loss(b.inputs, b.targets); },
+            [&] { return evaluate(model); });
+
+// QLoRA: 4-bit base weights, trainable adapters
+quantize(model, QuantType::NF4);
+add_lora(model, /*rank=*/16, /*alpha=*/32.0f, {"q_proj", "v_proj"});
+
+// Preference tuning
+auto out = dpo_loss(sequence_log_probs(policy.forward(chosen), chosen_targets, chosen_mask),
+                    sequence_log_probs(policy.forward(rejected), rejected_targets, rejected_mask),
+                    ref_chosen, ref_rejected, /*beta=*/0.1f);
+out.loss->backward();                                       // out.accuracy, out.chosen_reward, ...
+
+// GRPO: 8 samples of each prompt (prompts of any length, one batch), group-normalized rewards
+auto r = rl::sample_prompts(policy, prompts, /*group=*/8, o);
+TensorPtr old_lp, ref_lp;
+{ NoGradGuard ng; old_lp = rl::token_log_probs_of(policy, r, o.temperature).first;
+                  ref_lp = rl::token_log_probs_of(reference, r, o.temperature).first; }
+auto adv = reshape(grpo_advantages(r.by_prompt(rewards)), {rewards->size()});   // rewards [rows]
+auto [lp, mask] = rl::token_log_probs_of(policy, r, o.temperature);
+rl::grpo_loss(lp, old_lp, ref_lp, adv, mask).loss->backward();
+
+// Inference: speculative decoding with a small draft model; stop sequences and constrained decoding
+auto ids = speculative_generate(big, small, prompt, {/*max_new_tokens=*/128});
+GenerateOptions o;
+o.stop_sequences = {tok.encode("\n\n")};
+o.logits_processor = [&](int64_t row, const std::vector<int64_t>& so_far, std::vector<float>& logits) { grammar.mask(so_far, logits); };
+
+// Interpretability: cache, patch and ablate activations; train an SAE; read the logit lens
+ActivationCache cache(model, {"blocks.3.attn"});
+model.forward(clean_ids);
+auto h = patch_with(model, "blocks.3.attn", cache["blocks.3.attn"]);   // removed with h.remove()
+SparseAutoencoder sae(d_model, 16 * d_model, /*k=*/32);
+auto per_layer_logits = logit_lens(model, ids);
+
+// Merge finetunes of one base model
+merge::load(model, merge::ties(merge::snapshot(base), {merge::snapshot(math), merge::snapshot(code)}, 0.2f));
+```
 
 On a GPU, `linalg` factorizations and a few searches (`unique`, `searchsorted`, `bincount`, `histc`, `nonzero`) run on the host and copy their data there and back; nearly everything else runs on the device. Run `./build/test_research` to check all of it on your machine.
 
@@ -745,6 +797,8 @@ dummygrad's advantage is per-op overhead (no Python, no dispatcher), which domin
 ./build/test_research            # or with part of a name: ./build/test_research grad2/conv
 ./build/test_models
 ./build/test_engine
+./build/test_parity              # PyTorch-parity and research-toolkit additions
+./build/test_rl                  # reinforcement learning
 ```
 
 - **Gradients:** about 240 ops against finite differences, and nearly all of their second derivatives.

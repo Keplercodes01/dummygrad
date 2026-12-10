@@ -84,8 +84,8 @@ inline void load_lora(Module& model, const std::string& path) {
     for_each_linear(model, [&](const std::string& name, Linear& l) {
         auto a = tensors.find(name + ".lora_A"), b = tensors.find(name + ".lora_B"), s = tensors.find(name + ".lora_scale");
         if (a == tensors.end()) return;
-        if (b == tensors.end() || s == tensors.end() || a->second->ndim() != 2 || a->second->shape[0] != l.W->shape[0] ||
-            b->second->shape != std::vector<int64_t>{a->second->shape[1], l.W->shape[1]}) {
+        if (b == tensors.end() || s == tensors.end() || a->second->ndim() != 2 || a->second->shape[0] != l.in_features() ||
+            b->second->shape != std::vector<int64_t>{a->second->shape[1], l.out_features()}) {
             throw std::runtime_error("load_lora: the adapter of " + name + " does not fit the layer");
         }
         int rank = (int)a->second->shape[1];

@@ -91,10 +91,10 @@ public:
         auto x = x_in;
         if (opt.norm_first) {
             x = add(x, attend(norm1.forward(x)));
-            return add(x, feed(norm2.forward(x)));
+            return run_hooks(x_in, add(x, feed(norm2.forward(x))));
         }
         x = norm1.forward(add(x, attend(x)));
-        return norm2.forward(add(x, feed(x)));
+        return run_hooks(x_in, norm2.forward(add(x, feed(x))));
     }
     void visit(ModuleVisitor& v) override {
         v.module("self_attn", self_attn);
@@ -130,11 +130,11 @@ public:
         if (opt.norm_first) {
             x = add(x, attend(norm1.forward(x)));
             x = add(x, cross(norm2.forward(x)));
-            return add(x, feed(norm3.forward(x)));
+            return run_hooks(x_in, add(x, feed(norm3.forward(x))));
         }
         x = norm1.forward(add(x, attend(x)));
         x = norm2.forward(add(x, cross(x)));
-        return norm3.forward(add(x, feed(x)));
+        return run_hooks(x_in, norm3.forward(add(x, feed(x))));
     }
     void visit(ModuleVisitor& v) override {
         v.module("self_attn", self_attn);
@@ -144,6 +144,44 @@ public:
         v.module("norm1", norm1);
         v.module("norm2", norm2);
         v.module("norm3", norm3);
+    }
+};
+
+// Stacks of encoder or decoder layers with a final norm (torch.nn.TransformerEncoder / TransformerDecoder)
+class TransformerEncoder : public Module {
+public:
+    ModuleList<TransformerEncoderLayer> layers;
+    LayerNorm norm;
+    explicit TransformerEncoder(const TransformerOptions& o, int64_t num_layers = -1) : norm((int)o.d_model) {
+        for (int64_t i = 0; i < (num_layers < 0 ? o.encoder_layers : num_layers); ++i) layers.emplace_back(o);
+    }
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& src, const std::shared_ptr<Tensor>& mask = nullptr,
+                                    const std::shared_ptr<Tensor>& padding = nullptr, bool is_causal = false) {
+        auto x = src;
+        for (auto& layer : layers) x = layer->forward(x, mask, padding, is_causal);
+        return run_hooks(src, norm.forward(x));
+    }
+    void visit(ModuleVisitor& v) override {
+        v.module("layers", layers);
+        v.module("norm", norm);
+    }
+};
+class TransformerDecoder : public Module {
+public:
+    ModuleList<TransformerDecoderLayer> layers;
+    LayerNorm norm;
+    explicit TransformerDecoder(const TransformerOptions& o, int64_t num_layers = -1) : norm((int)o.d_model) {
+        for (int64_t i = 0; i < (num_layers < 0 ? o.decoder_layers : num_layers); ++i) layers.emplace_back(o);
+    }
+    std::shared_ptr<Tensor> forward(const std::shared_ptr<Tensor>& tgt, const std::shared_ptr<Tensor>& memory,
+                                    const std::shared_ptr<Tensor>& tgt_padding = nullptr, const std::shared_ptr<Tensor>& memory_padding = nullptr) {
+        auto x = tgt;
+        for (auto& layer : layers) x = layer->forward(x, memory, tgt_padding, memory_padding);
+        return run_hooks(tgt, norm.forward(x));
+    }
+    void visit(ModuleVisitor& v) override {
+        v.module("layers", layers);
+        v.module("norm", norm);
     }
 };
 

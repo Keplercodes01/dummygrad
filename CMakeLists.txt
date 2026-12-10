@@ -64,7 +64,8 @@ if(ENABLE_CUDA)
         set_source_files_properties(src/backends/cuda/cuda_ops.cu src/backends/cuda/cuda_core_ops.cu
                                     src/backends/cuda/cuda_attention.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
         list(APPEND DUMMYGRAD_SOURCES src/backends/cuda/cuda_ops.cu src/backends/cuda/cuda_core_ops.cu src/backends/cuda/cuda_attention.cu
-             src/kernels/kernels_cuda.cu src/kernels/kernels_sort.cu src/kernels/kernels_fft.cu)
+             src/kernels/kernels_cuda.cu src/kernels/kernels_sort.cu src/kernels/kernels_fft.cu
+             src/backends/cuda/cuda_quant.cu)
         message(STATUS "CUDA found: ${CMAKE_CUDA_COMPILER} (archs: ${CMAKE_CUDA_ARCHITECTURES}). Building with GPU support.")
     else()
         message(STATUS "CUDA compiler not found. Building CPU-only.")
@@ -194,6 +195,14 @@ if(DUMMYGRAD_BUILD_TESTS)
     add_executable(test_models tests/test_models.cpp)
     target_link_libraries(test_models PRIVATE dummygrad_engine)
     add_test(NAME test_models COMMAND test_models)
+
+    add_executable(test_parity tests/test_parity.cpp)
+    target_link_libraries(test_parity PRIVATE dummygrad_engine)
+    add_test(NAME test_parity COMMAND test_parity)
+
+    add_executable(test_rl tests/test_rl.cpp)
+    target_link_libraries(test_rl PRIVATE dummygrad_engine)
+    add_test(NAME test_rl COMMAND test_rl)
 
     # Against transformers on downloaded models: tests/compare_pretrained.py runs it (not a ctest)
     add_executable(pretrained_dump tests/pretrained_dump.cpp)

@@ -35,6 +35,7 @@
 // 5. Neural Network Layers & Optimizers
 #include "nn/linear.h"
 #include "nn/lora.h"
+#include "nn/quantize.h"
 #include "nn/embedding.h"
 #include "nn/layernorm.h"
 #include "nn/modern_layers.h"
@@ -44,10 +45,20 @@
 #include "nn/conv2d.h"
 #include "nn/maxpool2d.h"
 #include "nn/layers.h"
+#include "nn/losses.h"
+#include "nn/prune.h"
+#include "nn/inspect.h"
 #include "nn/recurrent.h"
 #include "nn/transformer_layers.h"
+#include "nn/ssm.h"
+#include "nn/objectives.h"   // DPO / SimPO / PPO / GRPO / InfoNCE / CLIP
+#include "nn/diffusion.h"    // noise schedules, DDPM / DDIM sampling
 #include "nn/optimizers.h"
 #include "nn/optim.h"
+#include "nn/optim_research.h"
+#include "nn/train_utils.h"      // freeze, decay groups, SAM, lr_find, grad norms
+#include "nn/merge.h"            // model soups, SLERP, task arithmetic, TIES, DARE
+#include "nn/interp.h"           // sparse autoencoders, logit lens, linear probes
 
 // 6. Reference Architectures, Generation & Pretrained Weights
 #include "models/transformer.h"
@@ -66,4 +77,8 @@
 #include "data.h"
 #include "tokenizer.h"
 #include "training.h"
+#include "tensorboard.h"
+#include "trainer.h"
+#include "metrics.h"
+#include "rl.h"                  // environments, buffers, GAE, PPO / DQN / SAC / GRPO, reward models
 #include "nn/grad_scaler.h"
