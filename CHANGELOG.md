@@ -4,6 +4,32 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
+The toolkit release. Most of what PyTorch, its domain libraries and the usual research add-ons offer, written for this engine and in its style:
+- PyTorch-parity ops and module tools (hooks, `functional_call`, `vmap`)
+- int8 / NF4 quantization and QLoRA
+- a `Trainer` and research optimizers
+- preference-tuning, RL and contrastive objectives
+- reinforcement learning (`rl.h`)
+- batched and speculative generation
+- interpretability tools and model merging
+
+Also 20% less memory for fp16 training on the 100M-parameter benchmark model, the bugs found in the post-v0.9.0 audit fixed, and the pretrained loaders checked against Hugging Face on real models.
+
+How it was tested:
+- CI runs every suite on Linux (with and without BLAS) and macOS, and under ASan + UBSan and TSan. They all pass, with no sanitizer findings.
+- On a Kaggle T4, `test_parity` (33 tests, including CUDA quantization against the CPU) and `test_rl` (12) pass.
+
+### Upgrading
+These calls now throw on input they used to mishandle silently or with undefined behaviour:
+- `sample_logits`, `generate` and `beam_search`: invalid sampling options, and NaN or +inf logits.
+- `nonzero`, `masked_select`, `unique`, `searchsorted`, `bincount`, `randperm` and `multinomial`: positions or counts past 2^24, which float32 cannot represent exactly.
+- `init::eye_`: tensors that are not 2-D.
+- Loading a tokenizer whose `post_processor` names a token missing from the vocabulary.
+
+Code that only calls these on valid input is unaffected. Otherwise the release adds API and changes no existing behaviour.
+
 ### Faster
 - **20% less memory for the 100M-parameter benchmark model in fp16** (3335 MB against 4146 on a T4; 4069 against 5254 in fp32), and about 1.5% less GPU time per step (kernel time 242.8 against 246.5 ms, measured second on a hotter GPU).
   - `model.loss(inputs, targets)` on `ModernTransformer` and `GPT`, through the new `linear_cross_entropy(hidden, weight, targets)`: the output layer and the loss without the [batch, time, vocab] logits, formed a chunk of rows at a time and dropped once they are gradients (430 MB of the saving here). `hidden_states()` gives the last normalized states. `dg_bench`, the examples and the README train with it; `dg_bench --full-logits` times the old way.
