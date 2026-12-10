@@ -1065,6 +1065,43 @@ std::string decoding_controls() {
     return "";
 }
 
+std::string batched_generation() {
+    manual_seed(12);
+    ModernTransformer model(tiny_lm());
+    // Greedy: every row of a left-padded batch equals generating that prompt alone
+    std::vector<std::vector<int64_t>> prompts = {{1, 2, 3, 4, 5}, {6}, {7, 8}};
+    GenerateOptions g;
+    g.temperature = 0.0f;
+    g.max_new_tokens = 7;
+    auto batch = generate_batch(model, prompts, g);
+    if (batch.size() != 3) return "rows";
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        auto alone = generate(model, tensor(std::vector<float>(prompts[i].begin(), prompts[i].end())), g)->to_vector();
+        if (batch[i].size() != alone.size()) return "row " + std::to_string(i) + " length";
+        for (size_t t = 0; t < alone.size(); ++t) {
+            if (batch[i][t] != (int64_t)alone[t]) return "row " + std::to_string(i) + " differs at " + std::to_string(t);
+        }
+    }
+    // A row that hits eos stops; the others go on
+    g.eos = {batch[1][1]};
+    auto stopped = generate_batch(model, prompts, g);
+    if (stopped[1].size() != 2) return "eos row length " + std::to_string(stopped[1].size());
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        // Each row is the unstopped one cut just after its first generated eos
+        auto expected = batch[i];
+        auto first = std::find(expected.begin() + (std::ptrdiff_t)prompts[i].size(), expected.end(), g.eos[0]);
+        if (first != expected.end()) expected.erase(first + 1, expected.end());
+        if (stopped[i] != expected) return "row " + std::to_string(i) + " after eos";
+    }
+    // Sampling stays in the vocabulary
+    GenerateOptions s;
+    s.max_new_tokens = 5;
+    for (const auto& row : generate_batch(model, prompts, s))
+        for (int64_t t : row) if (t < 0 || t >= 11) return "token out of range";
+    CHECK(expect_throw([&] { generate_batch(model, {{1}, {}}, s); }, "empty prompt"));
+    return "";
+}
+
 std::string train_utilities() {
     TwoLayer m;
     if (freeze(m, {"fc1."}) != 2 || m.fc1.W->requires_grad || !m.fc2.W->requires_grad) return "freeze";
@@ -1252,6 +1289,7 @@ int main(int argc, char** argv) {
     run("diffusion/schedule", diffusion_schedule);
     run("init/more", init_more);
     run("generate/decoding_controls", decoding_controls);
+    run("generate/batch", batched_generation);
     run("train/utilities", train_utilities);
     run("merge/methods", merging);
     run("objectives/distillation", distillation);
