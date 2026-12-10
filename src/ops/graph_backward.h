@@ -60,16 +60,6 @@ inline TensorList ScalarOpBackward::apply_graph(const TensorList& g) {
         default: return {mul_scalar(div(g[0], square(graph_input(*this, 0, a))), -scalar)};
     }
 }
-inline TensorList ConcatBackward::apply_graph(const TensorList& g) {
-    int nd = (int)a_shape.size();
-    int dim = axis == 0 ? nd - 2 : nd - 1;
-    int64_t na = a_shape[(size_t)dim], nb = b_shape[(size_t)dim];
-    return {narrow(g[0], dim, 0, na), narrow(g[0], dim, na, nb)};
-}
-inline TensorList CrossEntropyBackward::apply_graph(const TensorList& g) {
-    auto p = graph_input(*this, 0, pred);
-    return {mul(reshape(g[0], {}), mul_scalar(div(target, add_scalar(p, 1e-8f)), -1.0f / (float)num_samples))};
-}
 inline TensorList FusedCrossEntropyBackward::apply_graph(const TensorList& g) {
     auto l = reshape(graph_input(*this, 0, logits), {rows, vocab});
     auto t = reshape(targets, {rows, 1});
@@ -78,12 +68,6 @@ inline TensorList FusedCrossEntropyBackward::apply_graph(const TensorList& g) {
     auto d = mul(sub(softmax(l), one_hot), keep);
     auto scale = div(reshape(g[0], {}), clamp_min(reshape(count, {}), 1.0f));
     return {reshape(mul(d, scale), logits->shape)};
-}
-inline TensorList MseBackward::apply_graph(const TensorList& g) {
-    return {mul(mul_scalar(sub(graph_input(*this, 0, pred), target), 2.0f / (float)n), reshape(g[0], {}))};
-}
-inline TensorList L1LossBackward::apply_graph(const TensorList& g) {
-    return {mul(div_scalar(sign(sub(pred, target)), (float)n), reshape(g[0], {}))};
 }
 inline TensorList CausalMaskBackward::apply_graph(const TensorList& g) { return {tril(g[0])}; }
 inline TensorList SliceBackward::apply_graph(const TensorList& g) {
@@ -100,11 +84,6 @@ inline TensorList SoftmaxBackward::apply_graph(const TensorList& g) {
 }
 inline TensorList TransposeBackward::apply_graph(const TensorList& g) { return {transpose(g[0], dim0, dim1)}; }
 inline TensorList ViewBackward::apply_graph(const TensorList& g) { return {reshape(g[0], in_shape)}; }
-inline TensorList Im2ColBackward::apply_graph(const TensorList& g) {
-    int64_t B = x_shape[0], C = x_shape[1];
-    auto w = conv_detail::windows(x_shape, 2, {kH, kW}, {strideH, strideW}, {padH, padW}, {1, 1}, "im2col");
-    return {conv_detail::fold_windows(reshape(g[0], {B * C, w.kernel_size(), w.out_size()}), x_shape, w)};
-}
 namespace op_detail {
 // Gradients of a @ b (trans_b: a @ b^T, b 2-D) for the output gradient g, as differentiable ops
 inline TensorList matmul_grads(const TensorPtr& g, const TensorPtr& a, const TensorPtr& b, const std::vector<int64_t>& a_shape,

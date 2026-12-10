@@ -1,5 +1,4 @@
 #include "allocator.h"
-#include "metal/metal_backend.h"
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
@@ -140,30 +139,19 @@ void reset_peak_memory_stats() { CUDACachingAllocator::get().reset_peak(); }
 
 // Device dispatcher for memory requests
 void* get_memory(Device device, size_t bytes) {
-    if (device == Device::CPU || device == Device::TPU) {
+    if (device == Device::CPU) {
         return CPUCachingAllocator::get().allocate(bytes);
     }
     if (device == Device::CUDA) {
         return CUDACachingAllocator::get().allocate(bytes);
     }
-    if (device == Device::MPS) {
-        void* ptr = MetalBackend::get().allocate_shared_buffer(bytes);
-        if (ptr) return ptr;
-        return CPUCachingAllocator::get().allocate(bytes);
-    }
     throw std::runtime_error("Allocator: Unsupported device");
 }
 
 void free_memory(Device device, void* ptr, size_t bytes) {
-    if (device == Device::CPU || device == Device::TPU) {
+    if (device == Device::CPU) {
         CPUCachingAllocator::get().free(ptr, bytes);
     } else if (device == Device::CUDA) {
         CUDACachingAllocator::get().free(ptr, bytes);
-    } else if (device == Device::MPS) {
-        if (!MetalBackend::get().is_available()) {
-            CPUCachingAllocator::get().free(ptr, bytes);
-        } else {
-            MetalBackend::get().free_buffer(ptr, bytes);
-        }
     }
 }

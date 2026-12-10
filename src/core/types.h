@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-enum class Device { CPU, CUDA, MPS, TPU };
+enum class Device { CPU, CUDA };
 enum class DType { Float32, Float16, BFloat16, Int8 };
 
 inline size_t dtype_size(DType dtype) {

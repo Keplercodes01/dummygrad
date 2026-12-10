@@ -3,7 +3,6 @@
 #include "ops.h"
 #include "autograd.h"
 #include "staging.h"
-#include "tpu/pjrt_client.h"
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -337,7 +336,7 @@ std::shared_ptr<Tensor> Tensor::to(Device target_device, DType target_dtype, int
     }
 #endif
 
-    // Step 1: If dtype conversion is needed and tensor is on an accelerator (CUDA/TPU/MPS),
+    // Step 1: If dtype conversion is needed and tensor is on an accelerator (CUDA),
     // stage through CPU to perform the dtype conversion.
     if (this->dtype != target_dtype && this->device != Device::CPU) {
         auto host_tensor = this->to(Device::CPU, this->dtype, 0);
@@ -443,26 +442,6 @@ std::shared_ptr<Tensor> Tensor::to(Device target_device, DType target_dtype, int
 #else
         throw std::runtime_error("Tensor::to: CUDA requested but dummygrad was built without CUDA support");
 #endif
-    } else if (this->device == Device::CPU && target_device == Device::TPU) {
-        auto& mgr = PJRTTPUManager::get();
-        if (!mgr.is_available()) {
-            throw std::runtime_error("Tensor::to(TPU): " + mgr.error_message());
-        }
-        std::memcpy(out->storage->data, this->data_ptr<void>(), copy_bytes);
-        out->storage->tpu_handle = mgr.create_buffer_from_host(
-            this->data_ptr<void>(), this->shape, this->dtype, device_id
-        );
-    } else if (this->device == Device::TPU && target_device == Device::CPU) {
-        if (this->storage->tpu_handle) {
-            PJRTTPUManager::get().copy_to_host(*this->storage->tpu_handle, out->data_ptr<void>(), copy_bytes);
-        } else {
-            std::memcpy(out->data_ptr<void>(), this->data_ptr<void>(), copy_bytes);
-        }
-    } else if (this->device == Device::CPU && target_device == Device::MPS) {
-        // Direct zero-copy staging on Apple Silicon Unified Memory Architecture
-        std::memcpy(out->data_ptr<void>(), this->data_ptr<void>(), copy_bytes);
-    } else if (this->device == Device::MPS && target_device == Device::CPU) {
-        std::memcpy(out->data_ptr<void>(), this->data_ptr<void>(), copy_bytes);
     } else {
         // Automatically stage through host CPU memory
         return this->to(Device::CPU, this->dtype, 0)->to(target_device, target_dtype, device_id);

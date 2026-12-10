@@ -252,6 +252,15 @@ inline TensorPtr cat(const TensorList& xs_in, int dim_in = 0) {
         return grads;
     });
 }
+// Two tensors of the same rank (>= 2) joined along their second-to-last dimension (axis 0, rows) or
+// their last (axis 1, columns): cat({a, b}, ndim - 2 + axis). Kept for older code; prefer cat.
+inline TensorPtr concat(const TensorPtr& a, const TensorPtr& b, int axis) {
+    if (!a || !b) throw std::invalid_argument("concat: input tensors cannot be null");
+    if (a->ndim() < 2 || b->ndim() != a->ndim()) throw std::invalid_argument("concat requires tensors with matching ndim >= 2");
+    if (axis != 0 && axis != 1) throw std::invalid_argument("concat: axis must be 0 (row/seq) or 1 (column/feature)");
+    return cat({float32_input(a), float32_input(b)}, (int)a->ndim() - 2 + axis);
+}
+
 inline TensorPtr stack(const TensorList& xs, int dim = 0) {
     TensorList parts;
     for (const auto& t : xs) parts.push_back(unsqueeze(t, dim));

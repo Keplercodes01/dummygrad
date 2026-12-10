@@ -492,3 +492,16 @@ inline TensorPtr affine_grid(const TensorPtr& theta, int64_t H, int64_t W, bool 
     auto b = contiguous(expand(op_detail::from_values(base, {1, H * W, 3}, theta->device), {B, H * W, 3}));
     return reshape(matmul(b, transpose(theta, -2, -1)), {B, H, W, 2});
 }
+
+// conv2d and conv1d with positional stride and padding and no bias (older code): conv_nd with dilation 1
+inline TensorPtr conv2d(const TensorPtr& x, const TensorPtr& weight, int stride_h, int stride_w, int pad_h, int pad_w) {
+    if (!x || !weight || x->ndim() != 4 || weight->ndim() != 4) throw std::invalid_argument("conv2d: x must be [B, C_in, H, W] and weight [C_out, C_in, kH, kW]");
+    return conv_nd(x, weight, nullptr, {stride_h, stride_w}, {pad_h, pad_w}, {1}, 1);
+}
+inline TensorPtr conv2d(const TensorPtr& x, const TensorPtr& weight, int stride = 1, int padding = 0) {
+    return conv2d(x, weight, stride, stride, padding, padding);
+}
+inline TensorPtr conv1d(const TensorPtr& x, const TensorPtr& weight, int stride = 1, int padding = 0) {
+    if (!x || !weight || x->ndim() != 3 || weight->ndim() != 3) throw std::invalid_argument("conv1d: x must be [B, C_in, L] and weight [C_out, C_in, k]");
+    return conv_nd(x, weight, nullptr, {stride}, {padding}, {1}, 1);
+}

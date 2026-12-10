@@ -14,7 +14,7 @@ Storage::~Storage() {
 
 Storage::Storage(Storage&& other) noexcept
     : data(other.data), device(other.device), dtype(other.dtype),
-      total_bytes(other.total_bytes), tpu_handle(std::move(other.tpu_handle)) {
+      total_bytes(other.total_bytes) {
     other.data = nullptr;
     other.total_bytes = 0;
 }
@@ -26,7 +26,6 @@ Storage& Storage::operator=(Storage&& other) noexcept {
         device = other.device;
         dtype = other.dtype;
         total_bytes = other.total_bytes;
-        tpu_handle = std::move(other.tpu_handle);
         other.data = nullptr;
         other.total_bytes = 0;
     }

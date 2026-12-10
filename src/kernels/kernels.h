@@ -140,7 +140,7 @@ void fft(const float* x, float* out, int64_t rows, int64_t n, bool inverse);
 
 }  // namespace kern
 
-// CPU, MPS (unified memory) and TPU (host memory is authoritative) tensors run the host kernels
+// CPU tensors run the host kernels
 #ifdef USE_CUDA
 #define DG_KERNEL(dev, call)                          \
     do {                                              \

@@ -13,7 +13,7 @@
 
 // ============================================================================
 // 1. RMSNorm (Root Mean Square Layer Normalization)
-//    Used in LLaMA 1/2/3, Mistral, Gemma, DeepSeek, and modern LLMs.
+//    Used in Llama 1/2/3, Mistral, Gemma and most modern LLMs.
 //    Unlike standard LayerNorm, RMSNorm does not subtract the mean,
 //    yielding higher training throughput with identical convergence.
 // ============================================================================
@@ -187,7 +187,7 @@ public:
 
 // ============================================================================
 // 2. RoPE (Rotary Position Embeddings)
-//    Used across modern architectures (LLaMA 3, Gemma, Mistral, Falcon, Qwen)
+//    Used across modern architectures (Llama 3, Gemma, Mistral, Falcon)
 //    Applies continuous coordinate rotation to Query and Key representations.
 // ============================================================================
 
@@ -461,7 +461,7 @@ inline float clip_grad_norm_(const std::vector<std::shared_ptr<Tensor>>& paramet
 #endif
         for (const auto& g : grads) {
             if (g->device == Device::CUDA) continue;
-            if (g->device == Device::CPU || g->device == Device::MPS) {
+            if (g->device == Device::CPU) {
                 float* d = g->data_ptr<float>();
                 host_loop(g->size(), [=](int64_t i) { d[i] *= scale; });
             } else {
@@ -472,37 +472,3 @@ inline float clip_grad_norm_(const std::vector<std::shared_ptr<Tensor>>& paramet
     }
     return total_norm;
 }
-
-// ============================================================================
-// 5. CosineAnnealingLR (Cosine Annealing with Linear Warmup)
-//    Gold-standard learning rate scheduler for LLM pretraining.
-// ============================================================================
-
-class CosineAnnealingLR {
-public:
-    float base_lr;
-    float min_lr;
-    int max_steps;
-    int warmup_steps;
-    int current_step;
-
-    CosineAnnealingLR(float base_lr, int max_steps, int warmup_steps = 0, float min_lr = 0.0f)
-        : base_lr(base_lr), min_lr(min_lr), max_steps(max_steps), warmup_steps(warmup_steps), current_step(0) {}
-
-    float get_lr() const {
-        if (current_step < warmup_steps) {
-            return base_lr * static_cast<float>(current_step + 1) / static_cast<float>(std::max(1, warmup_steps));
-        }
-        if (current_step >= max_steps) {
-            return min_lr;
-        }
-        float progress = static_cast<float>(current_step - warmup_steps) /
-                         static_cast<float>(std::max(1, max_steps - warmup_steps));
-        const float PI = 3.14159265358979323846f;
-        return min_lr + 0.5f * (base_lr - min_lr) * (1.0f + std::cos(progress * PI));
-    }
-
-    void step() {
-        current_step++;
-    }
-};

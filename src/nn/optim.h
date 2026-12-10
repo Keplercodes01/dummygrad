@@ -3,8 +3,8 @@
 // Adagrad, Adadelta, RMSprop, Rprop, LBFGS, and Lion, Muon and Adafactor. Plus parameter groups by name,
 // learning-rate schedulers, EMA and SWA weight averaging.
 //
-// Adam in optimizers.h is AdamW (decoupled decay); SGD there is plain momentum SGD. All updates run as one
-// kernel per parameter on its device. Every optimizer has lr, step(params), zero_grad(params),
+// At global scope, SGD is optim::SGD and Adam is optim::AdamW (decoupled decay, as in most training code).
+// All updates run as one kernel per parameter on its device. Every optimizer has lr, step(params), zero_grad(params),
 // set_weight_decay, set_lr_scale and state_dict / load_state_dict for checkpoints.
 
 #include "optimizers.h"
@@ -40,7 +40,6 @@ public:
         s.step++;
         p->storage->bump_version();  // the update changes p in place
         update(p, g, s, lr * scales_.get(p, 1.0f), decay_.get(p, weight_decay));
-        if (p->device == Device::TPU) p->storage->tpu_handle.reset();
     }
     void zero_grad(const std::vector<std::shared_ptr<Tensor>>& params) { ::zero_grad(params); }
     // Weight decay for these parameters instead of weight_decay
@@ -63,7 +62,9 @@ public:
     void load_state_dict(const NamedTensors& named_params, const std::unordered_map<std::string, std::shared_ptr<Tensor>>& state) {
         for (const auto& [param_name, p] : named_params) {
             auto step = state.find(param_name + ".step");
-            if (step == state.end()) continue;
+            bool saved = step != state.end();
+            for (const auto& b : buffer_names()) saved = saved || state.count(param_name + "." + b);
+            if (!saved) continue;
             auto& s = state_.get(p);
             s.buffers.assign(buffer_names().size(), nullptr);
             for (size_t i = 0; i < buffer_names().size(); ++i) {
@@ -72,7 +73,7 @@ public:
                 s.buffers[i] = zeros(it->second->shape, p->device);
                 optim_detail::load_into(s.buffers[i], it->second, it->first);
             }
-            s.step = io::decode_int64(step->second);
+            s.step = step != state.end() ? io::decode_int64(step->second) : 1;  // older SGD checkpoints saved no step
         }
     }
 
@@ -726,3 +727,40 @@ inline void clip_grad_value_(const std::vector<std::shared_ptr<Tensor>>& params,
 }
 
 }  // namespace optim
+
+// The short names most training code uses. Adam is AdamW: decoupled weight decay, 0.01 by default;
+// optim::Adam is the original, with L2 decay added to the gradient.
+using SGD = optim::SGD;
+using Adam = optim::AdamW;
+using AdamW = optim::AdamW;
+
+// Linear warmup to base_lr, then a cosine decay to min_lr at max_steps: read get_lr(), call step() after each
+// optimizer step. optim::WarmupCosineLR is the same schedule as an LRScheduler.
+class CosineAnnealingLR {
+public:
+    float base_lr;
+    float min_lr;
+    int max_steps;
+    int warmup_steps;
+    int current_step;
+
+    CosineAnnealingLR(float base_lr, int max_steps, int warmup_steps = 0, float min_lr = 0.0f)
+        : base_lr(base_lr), min_lr(min_lr), max_steps(max_steps), warmup_steps(warmup_steps), current_step(0) {}
+
+    float get_lr() const {
+        if (current_step < warmup_steps) {
+            return base_lr * static_cast<float>(current_step + 1) / static_cast<float>(std::max(1, warmup_steps));
+        }
+        if (current_step >= max_steps) {
+            return min_lr;
+        }
+        float progress = static_cast<float>(current_step - warmup_steps) /
+                         static_cast<float>(std::max(1, max_steps - warmup_steps));
+        const float PI = 3.14159265358979323846f;
+        return min_lr + 0.5f * (base_lr - min_lr) * (1.0f + std::cos(progress * PI));
+    }
+
+    void step() {
+        current_step++;
+    }
+};

@@ -1,4 +1,4 @@
-// dummygrad engine test suite
+// dummygrad engine test suite.
 //
 //   1. Gradient checks (CPU): analytic gradients vs. central finite differences.
 //   2. Device parity (CUDA): forward outputs and gradients vs. the CPU implementation.

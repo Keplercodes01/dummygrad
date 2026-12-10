@@ -2,7 +2,7 @@
 // Models saved in the Hugging Face format: a folder with config.json and model.safetensors, or several
 // .safetensors files and model.safetensors.index.json.
 //
-//   auto model = load_llama("path/to/Llama-3.2-1B");   // Llama, Mistral and Qwen2 models
+//   auto model = load_llama("path/to/Llama-3.2-1B");   // Llama or Mistral
 //   model.to(Device::CUDA);
 //   auto gpt2 = load_gpt2("path/to/gpt2");
 //   save_llama(model, "my-model");                     // readable by transformers
@@ -107,7 +107,7 @@ inline void load_linear(Linear& l, const Checkpoint& c, const std::string& name,
 // The model a Llama-family config.json describes. max_seq_len limits the positions (0: the config's limit).
 inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_seq_len = 0) {
     const std::string type = c.get_string("model_type", "llama");
-    if (type != "llama" && type != "mistral" && type != "qwen2") throw std::runtime_error("load_llama: model type \"" + type + "\" is not supported (llama, mistral and qwen2 are)");
+    if (type != "llama" && type != "mistral") throw std::runtime_error("load_llama: model type \"" + type + "\" is not supported (llama and mistral are)");
     const std::string act = c.get_string("hidden_act", "silu");
     if (act != "silu" && act != "swish") throw std::runtime_error("load_llama: activation \"" + act + "\" is not supported");
     ModernTransformerConfig m;
@@ -120,8 +120,7 @@ inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_se
     m.head_dim = (int)c.get_int("head_dim", 0);
     m.norm_eps = (float)c.get("rms_norm_eps", 1e-6);
     m.tie_embeddings = c.get_bool("tie_word_embeddings", false);
-    m.qkv_bias = c.get_bool("attention_bias", type == "qwen2");
-    m.out_bias = type == "qwen2" ? false : c.get_bool("attention_bias", false);
+    m.qkv_bias = m.out_bias = c.get_bool("attention_bias", false);  // all four projections, or none
     m.ffn_bias = c.get_bool("mlp_bias", false);
 
     // Newer files keep all of RoPE in rope_parameters, older ones in rope_theta and rope_scaling
@@ -149,7 +148,7 @@ inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_se
     return m;
 }
 
-// A Llama, Mistral or Qwen2 model in float32 on the CPU
+// A Llama or Mistral model in float32 on the CPU
 inline ModernTransformer load_llama(const std::string& dir, int64_t max_seq_len = 0) {
     auto config = llama_config(json::parse_file(dir + "/config.json"), max_seq_len);
     pretrained::Checkpoint c(dir);
@@ -196,10 +195,9 @@ inline void save_llama(ModernTransformer& m, const std::string& dir) {
         out[name + ".bias"] = tb;
     };
     const auto& cfg = m.config;
-    // The only bias layouts config.json can express
-    bool qwen = cfg.qkv_bias && !cfg.out_bias;
-    if (!cfg.qkv_bias && cfg.out_bias) throw std::runtime_error("save_llama: a bias on the attention output alone has no Hugging Face equivalent");
-    if (qwen && cfg.ffn_bias) throw std::runtime_error("save_llama: these biases have no Hugging Face equivalent");
+    // What a Llama config.json can express
+    if (cfg.qkv_bias != cfg.out_bias) throw std::runtime_error("save_llama: Llama has biases on all four attention projections or on none");
+    if (cfg.qk_norm) throw std::runtime_error("save_llama: Llama has no query and key norms");
     out["model.embed_tokens.weight"] = host(m.token_emb.weight);
     if (m.lm_head) out["lm_head.weight"] = host(m.lm_head);
     out["model.norm.weight"] = host(m.rms_f.gamma);
@@ -221,8 +219,8 @@ inline void save_llama(ModernTransformer& m, const std::string& dir) {
     std::ostringstream os;
     os.precision(9);
     auto yes = [](bool v) { return v ? "true" : "false"; };
-    os << "{\n  \"architectures\": [\"" << (qwen ? "Qwen2ForCausalLM" : "LlamaForCausalLM") << "\"],\n"
-       << "  \"model_type\": \"" << (qwen ? "qwen2" : "llama") << "\",\n"
+    os << "{\n  \"architectures\": [\"LlamaForCausalLM\"],\n"
+       << "  \"model_type\": \"llama\",\n"
        << "  \"hidden_act\": \"silu\",\n"
        << "  \"vocab_size\": " << m.vocab_size << ",\n"
        << "  \"hidden_size\": " << m.d_model << ",\n"

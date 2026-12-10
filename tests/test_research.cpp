@@ -1,4 +1,4 @@
-// Tests of the op library, autograd API, layers, optimizers, linear algebra, transforms and distributions.
+// Tests of the op library, autograd API, layers, optimizers, linear algebra, transforms and distributions
 //
 //   1. Every differentiable op: gradients against finite differences, second derivatives (create_graph)
 //      against finite differences of the gradient, and, with a GPU, CUDA against the CPU.

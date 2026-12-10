@@ -1,4 +1,4 @@
-// dummygrad quickstart: tensors, autograd, and training a small network.
+// dummygrad quickstart: tensors, autograd, and training a small network
 //
 // Build and run from the repository root:
 //   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
