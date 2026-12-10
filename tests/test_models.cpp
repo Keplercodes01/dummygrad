@@ -979,6 +979,115 @@ static std::string attention_layouts() {
     return "";
 }
 
+// A model of one's own, loaded by rules: an embedding, and layers of a Linear (torch layout, rows reordered) and two
+// projections a checkpoint packs into one tensor stored [in, out]
+struct OwnLayer : public Module {
+    Linear fc{3, 3}, q{3, 2, 0.0f, false}, k{3, 2, 0.0f, false};
+    void visit(ModuleVisitor& v) override {
+        v.module("fc", fc);
+        v.module("q", q);
+        v.module("k", k);
+    }
+};
+struct OwnModel : public Module {
+    Embedding emb{5, 3};
+    std::vector<std::shared_ptr<OwnLayer>> layers{std::make_shared<OwnLayer>(), std::make_shared<OwnLayer>()};
+    void visit(ModuleVisitor& v) override {
+        v.module("emb", emb);
+        for (size_t i = 0; i < layers.size(); ++i) v.module("layers." + std::to_string(i), *layers[i]);
+    }
+};
+
+static std::string rule_checkpoints() {
+    using pretrained::Rule;
+    TempDir dir("rules");
+    Weights w;
+    add_weight(w, "embed.weight", {5, 3});
+    for (int l = 0; l < 2; ++l) {
+        const std::string p = "blocks." + std::to_string(l) + ".";
+        add_weight(w, p + "dense.weight", {3, 3});  // [out, in]
+        add_weight(w, p + "dense.bias", {3});
+        add_weight(w, p + "qk.weight", {3, 4});  // [in, q | k]
+        add_weight(w, p + "rotary.inv_freq", {2});
+    }
+    save_weights(w, dir.path + "/model.safetensors");
+    const std::vector<int64_t> order = {2, 0, 1};
+    const std::vector<Rule> rules = {
+        {"embed.weight", "emb.weight"},
+        Rule("blocks.{i}.dense.weight", "layers.{i}.fc.weight").reorder_rows(order),
+        Rule("blocks.{i}.dense.bias", "layers.{i}.fc.bias").reorder_rows(order),
+        Rule::split("blocks.{i}.qk.weight", {"layers.{i}.q.weight", "layers.{i}.k.weight"}, 1).as_stored(),
+        Rule::ignore("blocks.{i}.rotary.inv_freq"),
+    };
+    NoGradGuard no_grad;
+    OwnModel m;
+    load_pretrained(m, dir.path, rules);
+    CHECK(near(m.emb.weight, w.at("embed.weight").second, 0.0f, 0.0f));
+    for (int l = 0; l < 2; ++l) {
+        const std::string p = "blocks." + std::to_string(l) + ".";
+        const auto& dense = w.at(p + "dense.weight").second;
+        const auto& bias = w.at(p + "dense.bias").second;
+        const auto& qk = w.at(p + "qk.weight").second;
+        std::vector<float> fc, b, q, k;
+        for (int i = 0; i < 3; ++i)
+            for (int o = 0; o < 3; ++o) fc.push_back(dense[(size_t)(order[(size_t)o] * 3 + i)]);  // W[i][o] = torch[order[o]][i]
+        for (int o = 0; o < 3; ++o) b.push_back(bias[(size_t)order[(size_t)o]]);
+        for (int i = 0; i < 3; ++i)
+            for (int c = 0; c < 2; ++c) {
+                q.push_back(qk[(size_t)(i * 4 + c)]);
+                k.push_back(qk[(size_t)(i * 4 + 2 + c)]);
+            }
+        auto& layer = *m.layers[(size_t)l];
+        CHECK(near(layer.fc.W, fc, 0.0f, 0.0f));
+        CHECK(near(layer.fc.b, b, 0.0f, 0.0f));
+        CHECK(near(layer.q.W, q, 0.0f, 0.0f));
+        CHECK(near(layer.k.W, k, 0.0f, 0.0f));
+    }
+    // The same rules backwards give the checkpoint again, without the ignored tensors
+    auto back = pretrained_tensors(m, rules);
+    if (back.size() != 7) return "pretrained_tensors wrote " + std::to_string(back.size()) + " tensors";
+    for (const auto& [name, t] : back) {
+        auto it = w.find(name);
+        if (it == w.end()) return "pretrained_tensors wrote " + name;
+        if (t->shape != it->second.first) return name + " has the wrong shape";
+        CHECK(near(t, it->second.second, 0.0f, 0.0f));
+    }
+    // Each model tensor keeps its dtype
+    OwnModel half;
+    half.to(Device::CPU, DType::Float16);
+    load_pretrained(half, dir.path, rules);
+    if (half.layers[1]->fc.W->dtype != DType::Float16) return "loading changed the dtype";
+    CHECK(near(half.layers[1]->fc.W->to(Device::CPU, DType::Float32), m.layers[1]->fc.W->to_vector(), 1e-2f, 1e-2f));
+
+    // Errors name the tensors involved
+    auto error = [&](const std::vector<Rule>& r) -> std::string {
+        OwnModel fresh;
+        try {
+            load_pretrained(fresh, dir.path, r);
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+        return "";
+    };
+    auto fewer = rules;
+    fewer.pop_back();  // no rule for the rotary buffers
+    if (error(fewer).find("blocks.1.rotary.inv_freq") == std::string::npos) return "a tensor without a rule: " + error(fewer);
+    OwnModel subset;
+    load_pretrained(subset, dir.path, fewer, /*strict=*/false);
+    CHECK(near(subset.emb.weight, w.at("embed.weight").second, 0.0f, 0.0f));
+    auto misplaced = rules;
+    misplaced.erase(misplaced.begin() + 1);
+    misplaced[0] = Rule("embed.weight", "layers.0.fc.weight");  // [5, 3] for a [3, 3] Linear weight
+    auto e = error(misplaced);
+    if (e.find("[3, 5] after transposing") == std::string::npos || e.find("emb.weight") == std::string::npos) return "wrong shapes: " + e;
+    CHECK(expect_throw([&] { pretrained_tensors(m, std::vector<Rule>(rules.begin() + 1, rules.end())); }, "saving a model tensor no rule writes"));
+    w.erase("blocks.1.dense.bias");
+    save_weights(w, dir.path + "/model.safetensors");
+    e = error(rules);
+    if (e.find("layers.1.fc.bias") == std::string::npos || e.find("blocks.1.dense.bias") == std::string::npos) return "a missing tensor: " + e;
+    return "";
+}
+
 // The flash kernels (fp16 on tensor cores) against the GEMM path they replace: outputs and the three gradients at odd lengths, causal or not, with past keys, a mask, shared
 // key/value heads, heads read in place from [batch, time, heads, dim] memory, several head dims (above 64 the
 // key/value kernel runs two warps a block), and dQ alone (keys and values that need no gradient)
@@ -1538,6 +1647,7 @@ int main(int argc, char** argv) {
     run("json", json_values);
     run("llama_checkpoints", llama_checkpoints);
     run("gpt2_checkpoints", gpt2_checkpoints);
+    run("rule_checkpoints", rule_checkpoints);
     run("tokenizer_splitting", tokenizer_splitting);
     run("tokenizer_training", tokenizer_training);
     run("tokenizer_files", tokenizer_files);

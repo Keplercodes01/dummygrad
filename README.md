@@ -368,6 +368,26 @@ auto mine = Tokenizer::train(text, 4096, {"<|end|>"});     // byte-level BPE
 MixtureOfExperts moe(512, 1024, /*experts=*/8, /*top_k=*/2);   // add moe.aux_loss to your loss
 ```
 
+Pretrained weights for an architecture of your own load by name rules. `{i}` is a layer number, a Linear's
+`[out, in]` torch weight is transposed for you, and fp16 / bf16 / sharded checkpoints just work. Loading is
+strict: every model tensor must get a value, every checkpoint tensor must match a rule, and errors name both sides.
+
+```cpp
+using pretrained::Rule;
+std::vector<Rule> rules = {
+    {"model.embed_tokens.weight", "embed.weight"},
+    {"model.layers.{i}.mlp.up_proj.weight", "blocks.{i}.up.weight"},
+    Rule::split("h.{i}.attn.c_attn.weight", {"blocks.{i}.q.weight", "blocks.{i}.k.weight", "blocks.{i}.v.weight"}, 1)
+        .as_stored(),                                      // packed, and already [in, out]
+    Rule::ignore("model.layers.{i}.self_attn.rotary_emb.inv_freq"),
+};
+load_pretrained(my_model, "path/to/checkpoint", rules);
+save_pretrained(my_model, "out", rules);                   // the same rules backwards
+```
+
+`llama_rules(model)` and `gpt2_rules()` are the rules `load_llama` and `load_gpt2` use. The architecture itself
+must compute what the original does (a different norm or activation is model code, not a rule).
+
 - Loading is tested against plain-loop implementations of the Hugging Face forward passes on small random models, in both directions for the Llama family. No full-size checkpoint is part of the tests.
 - Models load in Float32 (a 1B model takes about 5 GB). Prompts in a batch must have the same length.
 - Tokenizers split words exactly for ASCII and for Latin, Greek, Cyrillic, Hebrew, Arabic, Korean, Japanese and Chinese letters, approximately for other scripts, and do not apply Unicode normalization. Decoding is always exact.

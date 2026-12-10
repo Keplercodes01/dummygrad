@@ -6,103 +6,23 @@
 //   model.to(Device::CUDA);
 //   auto gpt2 = load_gpt2("path/to/gpt2");
 //   save_llama(model, "my-model");                     // readable by transformers
+//
+// Each is a list of name rules for load_pretrained / save_pretrained (checkpoint_rules.h); llama_rules and
+// gpt2_rules return them, as a starting point for models of your own.
 
-#include "generate.h"
+#include "checkpoint_rules.h"
 #include "init.h"
 #include "json.h"
-#include "serialization.h"
 #include "transformer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <fstream>
-#include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <utility>
 #include <vector>
-
-namespace pretrained {
-
-// The tensors of a model folder, read one at a time
-class Checkpoint {
-public:
-    explicit Checkpoint(const std::string& dir) {
-        const std::string index = dir + "/model.safetensors.index.json";
-        if (std::ifstream(index).good()) {
-            auto parsed = json::parse_file(index);
-            std::unordered_map<std::string, size_t> opened;
-            for (const auto& [tensor, shard] : parsed.at("weight_map").object) {
-                const std::string& name = shard.as_string();
-                if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) throw std::runtime_error("checkpoint index names a file outside the folder: " + name);
-                auto it = opened.find(name);
-                if (it == opened.end()) {
-                    it = opened.emplace(name, files_.size()).first;
-                    files_.push_back(std::make_shared<io::SafeTensorsFile>(dir + "/" + name));
-                }
-                where_[tensor] = it->second;
-            }
-        } else {
-            files_.push_back(std::make_shared<io::SafeTensorsFile>(dir + "/model.safetensors"));
-            for (const auto& e : files_[0]->entries()) where_[e.first] = 0;
-        }
-    }
-
-    bool has(const std::string& name) const { return where_.count(name) > 0; }
-
-    // As Float32, checked against the shape the model expects
-    std::shared_ptr<Tensor> read(const std::string& name, const std::vector<int64_t>& shape) const {
-        auto it = where_.find(name);
-        if (it == where_.end()) throw std::runtime_error("the checkpoint has no tensor " + name);
-        auto t = files_[it->second]->read(name);
-        if (t->shape != shape) throw std::runtime_error(name + " is " + shape_string(t->shape) + " in the checkpoint, the model expects " + shape_string(shape));
-        return t->to(Device::CPU, DType::Float32);
-    }
-
-private:
-    std::vector<std::shared_ptr<io::SafeTensorsFile>> files_;
-    std::unordered_map<std::string, size_t> where_;
-};
-
-inline void copy_into(const std::shared_ptr<Tensor>& dst, const std::shared_ptr<Tensor>& src) {
-    if (dst->size() != src->size()) throw std::logic_error("copy_into: sizes differ");
-    std::memcpy(dst->data_ptr<float>(), src->data_ptr<float>(), (size_t)dst->size() * sizeof(float));
-    dst->storage->bump_version();
-}
-
-// Where each output of a rotary projection lives in a Hugging Face weight. There the two halves of a rotated pair
-// are head_dim / 2 apart, here they are neighbours.
-inline std::vector<int64_t> rotary_order(int64_t heads, int64_t head_dim) {
-    std::vector<int64_t> order;
-    for (int64_t h = 0; h < heads; ++h)
-        for (int64_t j = 0; j < head_dim / 2; ++j)
-            for (int64_t half = 0; half < 2; ++half) order.push_back(h * head_dim + half * (head_dim / 2) + j);
-    return order;
-}
-
-// A torch Linear ([out, in], rows reordered) into a Linear here ([in, out])
-inline void load_linear(Linear& l, const Checkpoint& c, const std::string& name, const std::vector<int64_t>& order = {}) {
-    int64_t in = l.W->shape[0], out = l.W->shape[1];
-    auto w = c.read(name + ".weight", {out, in});
-    const float* src = w->data_ptr<float>();
-    float* dst = l.W->data_ptr<float>();
-    parallel_for(0, in, std::max<int64_t>(1, 32768 / std::max<int64_t>(1, out)), [&](int64_t b, int64_t e) {
-        for (int64_t i = b; i < e; ++i)
-            for (int64_t o = 0; o < out; ++o) dst[i * out + o] = src[(order.empty() ? o : order[(size_t)o]) * in + i];
-    });
-    l.W->storage->bump_version();
-    if (!l.b) {
-        if (c.has(name + ".bias")) throw std::runtime_error(name + " has a bias in the checkpoint but not in the model");
-        return;
-    }
-    auto bias = c.read(name + ".bias", {out});
-    for (int64_t o = 0; o < out; ++o) l.b->data_ptr<float>()[o] = bias->data_ptr<float>()[order.empty() ? o : order[(size_t)o]];
-    l.b->storage->bump_version();
-}
-
-}  // namespace pretrained
 
 // The model a Llama-family config.json describes. max_seq_len limits the positions (0: the config's limit).
 inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_seq_len = 0) {
@@ -148,73 +68,55 @@ inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_se
     return m;
 }
 
+// The names of a Hugging Face Llama checkpoint for a ModernTransformer: Linear weights transposed, the rows of the
+// query and key projections reordered for RoPE (see pretrained::rotary_order)
+inline std::vector<pretrained::Rule> llama_rules(const ModernTransformer& m) {
+    using pretrained::Rule;
+    const auto q = pretrained::rotary_order(m.n_heads, m.head_dim), k = pretrained::rotary_order(m.n_kv_heads, m.head_dim);
+    std::vector<Rule> rules = {
+        {"model.embed_tokens.weight", "token_emb.weight"},
+        m.lm_head ? Rule("lm_head.weight", "lm_head") : Rule::ignore("lm_head.weight"),  // tied: some files hold a copy
+        {"model.norm.weight", "rms_f.gamma"},
+        {"model.layers.{i}.input_layernorm.weight", "blocks.{i}.rms1.gamma"},
+        {"model.layers.{i}.post_attention_layernorm.weight", "blocks.{i}.rms2.gamma"},
+        Rule::ignore("model.layers.{i}.self_attn.rotary_emb.inv_freq"),
+    };
+    const std::pair<const char*, const char*> linears[] = {
+        {"self_attn.q_proj", "attn.W_q"}, {"self_attn.k_proj", "attn.W_k"}, {"self_attn.v_proj", "attn.W_v"},
+        {"self_attn.o_proj", "attn.W_o"}, {"mlp.gate_proj", "ffn.w_gate"},  {"mlp.up_proj", "ffn.w_up"},
+        {"mlp.down_proj", "ffn.w_down"},
+    };
+    for (const auto& [hf, here] : linears) {
+        for (const char* part : {".weight", ".bias"}) {
+            Rule r(std::string("model.layers.{i}.") + hf + part, std::string("blocks.{i}.") + here + part);
+            if (std::string(hf) == "self_attn.q_proj") r.reorder_rows(q);
+            if (std::string(hf) == "self_attn.k_proj") r.reorder_rows(k);
+            rules.push_back(r);
+        }
+    }
+    return rules;
+}
+
 // A Llama or Mistral model in float32 on the CPU
 inline ModernTransformer load_llama(const std::string& dir, int64_t max_seq_len = 0) {
     auto config = llama_config(json::parse_file(dir + "/config.json"), max_seq_len);
-    pretrained::Checkpoint c(dir);
     SkipInitGuard skip_init;
     ModernTransformer m(config);
-    const int64_t D = config.d_model;
-    pretrained::copy_into(m.token_emb.weight, c.read("model.embed_tokens.weight", {config.vocab_size, D}));
-    if (m.lm_head) pretrained::copy_into(m.lm_head, c.read("lm_head.weight", {config.vocab_size, D}));
-    pretrained::copy_into(m.rms_f.gamma, c.read("model.norm.weight", {D}));
-    for (int i = 0; i < config.n_layers; ++i) {
-        auto& b = *m.blocks[(size_t)i];
-        const std::string p = "model.layers." + std::to_string(i) + ".";
-        pretrained::copy_into(b.rms1.gamma, c.read(p + "input_layernorm.weight", {D}));
-        pretrained::copy_into(b.rms2.gamma, c.read(p + "post_attention_layernorm.weight", {D}));
-        pretrained::load_linear(b.attn.W_q, c, p + "self_attn.q_proj", pretrained::rotary_order(m.n_heads, m.head_dim));
-        pretrained::load_linear(b.attn.W_k, c, p + "self_attn.k_proj", pretrained::rotary_order(m.n_kv_heads, m.head_dim));
-        pretrained::load_linear(b.attn.W_v, c, p + "self_attn.v_proj");
-        pretrained::load_linear(b.attn.W_o, c, p + "self_attn.o_proj");
-        pretrained::load_linear(b.ffn.w_gate, c, p + "mlp.gate_proj");
-        pretrained::load_linear(b.ffn.w_up, c, p + "mlp.up_proj");
-        pretrained::load_linear(b.ffn.w_down, c, p + "mlp.down_proj");
-    }
+    load_pretrained(m, dir, llama_rules(m));
     return m;
 }
 
 // Writes config.json and model.safetensors, in float32, into an existing folder
 inline void save_llama(ModernTransformer& m, const std::string& dir) {
-    std::unordered_map<std::string, std::shared_ptr<Tensor>> out;
-    auto host = [](const std::shared_ptr<Tensor>& t) { return make_contiguous(t)->to(Device::CPU, DType::Float32); };
-    auto save_linear = [&](Linear& l, const std::string& name, const std::vector<int64_t>& order = {}) {
-        if (l.lora_A) throw std::runtime_error("save_llama: merge the LoRA adapters first");
-        int64_t in = l.W->shape[0], n_out = l.W->shape[1];
-        auto w = host(l.W);
-        auto t = std::make_shared<Tensor>(std::vector<int64_t>{n_out, in}, Device::CPU, DType::Float32, false);
-        for (int64_t o = 0; o < n_out; ++o) {
-            float* row = t->data_ptr<float>() + (order.empty() ? o : order[(size_t)o]) * in;
-            for (int64_t i = 0; i < in; ++i) row[i] = w->data_ptr<float>()[i * n_out + o];
-        }
-        out[name + ".weight"] = t;
-        if (!l.b) return;
-        auto b = host(l.b);
-        auto tb = std::make_shared<Tensor>(std::vector<int64_t>{n_out}, Device::CPU, DType::Float32, false);
-        for (int64_t o = 0; o < n_out; ++o) tb->data_ptr<float>()[order.empty() ? o : order[(size_t)o]] = b->data_ptr<float>()[o];
-        out[name + ".bias"] = tb;
-    };
     const auto& cfg = m.config;
     // What a Llama config.json can express
     if (cfg.qkv_bias != cfg.out_bias) throw std::runtime_error("save_llama: Llama has biases on all four attention projections or on none");
     if (cfg.qk_norm) throw std::runtime_error("save_llama: Llama has no query and key norms");
-    out["model.embed_tokens.weight"] = host(m.token_emb.weight);
-    if (m.lm_head) out["lm_head.weight"] = host(m.lm_head);
-    out["model.norm.weight"] = host(m.rms_f.gamma);
-    for (size_t i = 0; i < m.blocks.size(); ++i) {
-        auto& b = *m.blocks[i];
-        const std::string p = "model.layers." + std::to_string(i) + ".";
-        out[p + "input_layernorm.weight"] = host(b.rms1.gamma);
-        out[p + "post_attention_layernorm.weight"] = host(b.rms2.gamma);
-        save_linear(b.attn.W_q, p + "self_attn.q_proj", pretrained::rotary_order(m.n_heads, m.head_dim));
-        save_linear(b.attn.W_k, p + "self_attn.k_proj", pretrained::rotary_order(m.n_kv_heads, m.head_dim));
-        save_linear(b.attn.W_v, p + "self_attn.v_proj");
-        save_linear(b.attn.W_o, p + "self_attn.o_proj");
-        save_linear(b.ffn.w_gate, p + "mlp.gate_proj");
-        save_linear(b.ffn.w_up, p + "mlp.up_proj");
-        save_linear(b.ffn.w_down, p + "mlp.down_proj");
+    for (auto& [name, mod] : m.named_modules()) {
+        auto* l = dynamic_cast<Linear*>(mod);
+        if (l && l->lora_A) throw std::runtime_error("save_llama: merge the LoRA adapters first");
     }
-    io::save_safetensors(dir + "/model.safetensors", out);
+    save_pretrained(m, dir, llama_rules(m));
 
     std::ostringstream os;
     os.precision(9);
@@ -248,6 +150,36 @@ inline void save_llama(ModernTransformer& m, const std::string& dir) {
     config << os.str();
 }
 
+// The names of a Hugging Face GPT-2 checkpoint for a GPT, under prefix ("transformer." or none). GPT-2 keeps its
+// projections [in, out] already, and the query, key and value projections side by side in one tensor.
+inline std::vector<pretrained::Rule> gpt2_rules(const std::string& prefix = "") {
+    using pretrained::Rule;
+    const std::string h = prefix + "h.{i}.", b = "blocks.{i}.";
+    std::vector<Rule> rules = {
+        {prefix + "wte.weight", "token_emb.weight"},
+        {prefix + "wpe.weight", "pos_emb.weight"},
+        {prefix + "ln_f.weight", "ln_f.gamma"},
+        {prefix + "ln_f.bias", "ln_f.beta"},
+        {h + "ln_1.weight", b + "ln1.gamma"},
+        {h + "ln_1.bias", b + "ln1.beta"},
+        {h + "ln_2.weight", b + "ln2.gamma"},
+        {h + "ln_2.bias", b + "ln2.beta"},
+        Rule::split(h + "attn.c_attn.weight", {b + "attn.W_q.weight", b + "attn.W_k.weight", b + "attn.W_v.weight"}, 1).as_stored(),
+        Rule::split(h + "attn.c_attn.bias", {b + "attn.W_q.bias", b + "attn.W_k.bias", b + "attn.W_v.bias"}, 0),
+        Rule(h + "attn.c_proj.weight", b + "attn.W_o.weight").as_stored(),
+        {h + "attn.c_proj.bias", b + "attn.W_o.bias"},
+        Rule(h + "mlp.c_fc.weight", b + "ffn.fc1.weight").as_stored(),
+        {h + "mlp.c_fc.bias", b + "ffn.fc1.bias"},
+        Rule(h + "mlp.c_proj.weight", b + "ffn.fc2.weight").as_stored(),
+        {h + "mlp.c_proj.bias", b + "ffn.fc2.bias"},
+        // The causal mask buffers of older files, and a copy of the tied output head
+        Rule::ignore(h + "attn.bias"),
+        Rule::ignore(h + "attn.masked_bias"),
+        Rule::ignore("lm_head.weight"),
+    };
+    return rules;
+}
+
 // GPT-2 (any size) in float32 on the CPU
 inline GPT load_gpt2(const std::string& dir) {
     auto cfg = json::parse_file(dir + "/config.json");
@@ -255,41 +187,10 @@ inline GPT load_gpt2(const std::string& dir) {
     if (act != "gelu_new" && act != "gelu_pytorch_tanh") throw std::runtime_error("load_gpt2: activation \"" + act + "\" is not supported");
     if (std::abs(cfg.get("layer_norm_epsilon", 1e-5) - 1e-5) > 1e-9) throw std::runtime_error("load_gpt2: layer_norm_epsilon must be 1e-5");
     const int64_t V = cfg.at("vocab_size").as_int(), P = cfg.at("n_positions").as_int(), D = cfg.at("n_embd").as_int();
-    const int n_layers = (int)cfg.at("n_layer").as_int();
     if (cfg.get_int("n_inner", 4 * D) != 4 * D) throw std::runtime_error("load_gpt2: n_inner must be 4 * n_embd");
     pretrained::Checkpoint c(dir);
-    const std::string root = c.has("wte.weight") ? "" : "transformer.";
     SkipInitGuard skip_init;
-    GPT m((int)V, (int)P, (int)D, (int)cfg.at("n_head").as_int(), n_layers);
-    pretrained::copy_into(m.token_emb.weight, c.read(root + "wte.weight", {V, D}));
-    pretrained::copy_into(m.pos_emb.weight, c.read(root + "wpe.weight", {P, D}));
-    auto load_norm = [&](LayerNorm& n, const std::string& name) {
-        pretrained::copy_into(n.gamma, c.read(name + ".weight", {D}));
-        pretrained::copy_into(n.beta, c.read(name + ".bias", {D}));
-    };
-    // GPT-2 keeps its weights [in, out], as here
-    auto load_conv1d = [&](Linear& l, const std::string& name) {
-        pretrained::copy_into(l.W, c.read(name + ".weight", l.W->shape));
-        pretrained::copy_into(l.b, c.read(name + ".bias", {l.W->shape[1]}));
-    };
-    load_norm(m.ln_f, root + "ln_f");
-    for (int i = 0; i < n_layers; ++i) {
-        auto& b = *m.blocks[(size_t)i];
-        const std::string p = root + "h." + std::to_string(i) + ".";
-        load_norm(b.ln1, p + "ln_1");
-        load_norm(b.ln2, p + "ln_2");
-        load_conv1d(b.attn.W_o, p + "attn.c_proj");
-        load_conv1d(b.ffn.fc1, p + "mlp.c_fc");
-        load_conv1d(b.ffn.fc2, p + "mlp.c_proj");
-        // One matrix holds the query, key and value projections side by side
-        auto w = c.read(p + "attn.c_attn.weight", {D, 3 * D}), bias = c.read(p + "attn.c_attn.bias", {3 * D});
-        Linear* parts[3] = {&b.attn.W_q, &b.attn.W_k, &b.attn.W_v};
-        for (int k = 0; k < 3; ++k) {
-            for (int64_t r = 0; r < D; ++r) std::memcpy(parts[k]->W->data_ptr<float>() + r * D, w->data_ptr<float>() + r * 3 * D + k * D, (size_t)D * sizeof(float));
-            std::memcpy(parts[k]->b->data_ptr<float>(), bias->data_ptr<float>() + k * D, (size_t)D * sizeof(float));
-            parts[k]->W->storage->bump_version();
-            parts[k]->b->storage->bump_version();
-        }
-    }
+    GPT m((int)V, (int)P, (int)D, (int)cfg.at("n_head").as_int(), (int)cfg.at("n_layer").as_int());
+    load_pretrained(m, c, gpt2_rules(c.has("wte.weight") ? "" : "transformer."));
     return m;
 }
