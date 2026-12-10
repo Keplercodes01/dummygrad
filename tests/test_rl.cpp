@@ -283,7 +283,11 @@ std::string language_models() {
     auto hidden = arange(0, 24)->reshape({2, 3, 4});
     CHECK(near(rl::last_token_hidden(hidden, tensor({1, 1, 0, 1, 1, 1}, {2, 3})), {4, 5, 6, 7, 20, 21, 22, 23}));
     rl::AdaptiveKLController kl(0.2f, 6.0f, 100);
-    if (!(kl.update(12.0f, 10) > 0.2f) || !(kl.update(0.0f, 10) < kl.coef + 1e-9f)) return "KL controller";
+    // KL above target raises the coefficient by the clipped error: 0.2 * (1 + 0.2 * 10 / 100); below lowers it
+    float up = kl.update(12.0f, 10);
+    if (std::fabs(up - 0.2f * 1.02f) > 1e-7f) return "KL controller up: " + std::to_string(up);
+    float down = kl.update(0.0f, 10);
+    if (std::fabs(down - up * 0.98f) > 1e-7f) return "KL controller down: " + std::to_string(down);
     // Rollouts from a real model: masks stop after eos
     manual_seed(6);
     ModernTransformer model(tiny_lm());
