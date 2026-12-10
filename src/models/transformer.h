@@ -176,7 +176,7 @@ public:
 
 // ============================================================================
 // Modern Transformer Block (RMSNorm + Attention/RoPE + SwiGLU)
-// Architecture standard across LLaMA 3, Mistral, Gemma 2, Qwen 2, and DeepSeek
+// The architecture of Llama 3, Mistral and Gemma 2
 // ============================================================================
 struct ModernTransformerConfig {
     int vocab_size = 0, max_seq_len = 0, d_model = 0, n_heads = 0, n_layers = 0;
@@ -189,7 +189,7 @@ struct ModernTransformerConfig {
     RopeScaling rope_scaling;
     bool tie_embeddings = true;  // false: a separate output matrix, lm_head
     bool causal = true;
-    bool qk_norm = false;  // RMSNorm of each head's queries and keys before RoPE (Qwen3)
+    bool qk_norm = false;  // RMSNorm of each head's queries and keys before RoPE
     // Activation checkpointing: each block keeps only its input [batch, time, d_model] and recomputes its
     // activations during backward, one block at a time: much less activation memory, for one more forward
     // pass. Forward hooks of the blocks' modules run again during the recomputation.
@@ -252,7 +252,7 @@ public:
 };
 
 // ============================================================================
-// Modern Transformer Language Model (LLaMA / Mistral / DeepSeek Stack)
+// Modern Transformer Language Model (Llama / Mistral stack)
 // Features:
 // - Zero learned absolute positional embeddings (uses RoPE)
 // - RMSNorm (no mean reduction overhead)

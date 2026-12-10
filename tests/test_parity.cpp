@@ -1306,7 +1306,7 @@ std::string legacy_api() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Activation checkpointing per block, and per-head query / key norms (Qwen3)
+// Activation checkpointing per block, and per-head query / key norms
 // ---------------------------------------------------------------------------------------------
 
 std::string checkpointing_qk_norm() {
@@ -1335,7 +1335,7 @@ std::string checkpointing_qk_norm() {
         CHECK(near(saved.forward(ids), plain.forward(ids)->to_vector()));
     }
 
-    // qk_norm: norms of head_dim in each block, saved as Qwen3 in Hugging Face's head layout, loaded back
+    // qk_norm: a norm of head_dim per block for queries and one for keys, trained like any other parameter
     auto q = tiny_lm(2);
     q.qk_norm = true;
     ModernTransformer m(q);
@@ -1344,25 +1344,15 @@ std::string checkpointing_qk_norm() {
     bool named = false;
     for (auto& [n, t] : m.named_parameters()) named = named || n == "blocks.0.attn.k_norm.gamma";
     if (!named) return "k_norm is not a named parameter";
-    for (auto& blk : m.blocks) {
-        for (int64_t k = 0; k < 4; ++k) {
-            blk->attn.q_norm->gamma->data_ptr<float>()[k] = 1.0f + 0.1f * (float)k;
-            blk->attn.k_norm->gamma->data_ptr<float>()[k] = 0.5f + 0.2f * (float)k;
-        }
-    }
-    TempDir dir("qwen3");
-    save_llama(m, dir.path);
-    auto file = io::load_safetensors(dir.path + "/model.safetensors", Device::CPU);
-    // Hugging Face pairs dimension j with j + head_dim / 2; here pairs are neighbours: [g0, g2, g1, g3]
-    CHECK(near(file.at("model.layers.0.self_attn.q_norm.weight"), {1.0f, 1.2f, 1.1f, 1.3f}));
-    auto back = load_llama(dir.path);
-    if (!back.config.qk_norm) return "the saved config does not say qwen3";
+    m.loss(ids, targets)->backward();
+    if (!attn.q_norm->gamma->grad || !attn.k_norm->gamma->grad) return "the query and key norms got no gradient";
+    // The norms change the output (they are not skipped); a Llama checkpoint cannot hold them
     NoGradGuard ng;
-    auto ids2 = tensor({3, 1, 4, 1, 5, 9, 2, 6}, {1, 8});
-    CHECK(near(back.forward(ids2), m.forward(ids2)->to_vector(), 1e-5f, 1e-5f));
-    // The norms change the output (they are not skipped)
-    m.blocks[0]->attn.q_norm->gamma->fill_(3.0f);
-    if (near(back.forward(ids2), m.forward(ids2)->to_vector(), 1e-4f).empty()) return "q_norm has no effect";
+    auto before = m.forward(ids)->to_vector();
+    attn.q_norm->gamma->fill_(3.0f);
+    if (near(m.forward(ids), before, 1e-4f).empty()) return "q_norm has no effect";
+    TempDir dir("qk_norm");
+    CHECK(expect_throw([&] { save_llama(m, dir.path); }, "a Llama checkpoint with query and key norms"));
     return "";
 }
 

@@ -2,7 +2,7 @@
 greedy text against `transformers`. Needs a GPU machine with torch, transformers and internet (Colab, Kaggle).
 
     cmake --build build --target pretrained_dump
-    python tests/compare_pretrained.py --build build [--models gpt2 smollm qwen qwen3]
+    python tests/compare_pretrained.py --build build [--models gpt2 smollm]
 
 Exits 1 if any check fails. Thresholds: fp32 logits within 1e-4 of the largest logit and the same most likely
 token at every position; fp16 within 2e-2 and the same token at 95% of positions; the greedy continuation
@@ -21,8 +21,6 @@ import numpy as np
 MODELS = {
     "gpt2": ("openai-community/gpt2", "gpt2"),
     "smollm": ("HuggingFaceTB/SmolLM-135M", "llama"),
-    "qwen": ("Qwen/Qwen2.5-0.5B", "llama"),  # attention biases, another splitting rule
-    "qwen3": ("Qwen/Qwen3-0.6B", "llama"),  # per-head query and key norms, head_dim != hidden / heads
 }
 
 # (label, text, exact): exact means the splitter is documented to match the original on it

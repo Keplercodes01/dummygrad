@@ -66,7 +66,7 @@ public:
     int n_kv_heads;
     int d_k;
     bool causal;
-    // With Options::qk_norm: RMSNorm over each head's queries and keys before RoPE, as in Qwen3 (null otherwise)
+    // With Options::qk_norm: RMSNorm over each head's queries and keys before RoPE (null otherwise)
     std::shared_ptr<RMSNorm> q_norm, k_norm;
 
     struct Options {

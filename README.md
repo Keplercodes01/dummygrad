@@ -37,7 +37,7 @@ auto g = autograd::grad({sum(net.forward(point))}, {point}, {}, true, /*create_g
 | **Autograd** | gradients of any order, Jacobians, Hessians, hooks, checkpointing, custom ops, anomaly detection |
 | **Ops** | about 300: broadcasting, views, indexing, reductions, sorting, `einsum`, convolutions, pooling, losses |
 | **Layers** | transformers (RoPE, GQA, SwiGLU, RMSNorm), mixture of experts, convolutions, RNN/LSTM/GRU, normalization, dropout |
-| **Language models** | Llama, Mistral, Qwen2, Qwen3 and GPT-2 checkpoints, tokenizers, generation with a KV cache, beam search, LoRA |
+| **Language models** | Llama, Mistral and GPT-2 checkpoints, tokenizers, generation with a KV cache, beam search, LoRA |
 | **Training** | 15 optimizers, 12 schedules, fp16/bf16 autocast, multi-GPU, resumable checkpoints, data loaders, EMA |
 | **Numerics** | `linalg`, `fft`, `distributions`, random numbers that repeat on every device |
 | **Devices** | NVIDIA GPUs (CUDA) and CPUs (x86, ARM) |
@@ -345,7 +345,7 @@ The scaler follows PyTorch's `GradScaler`: it starts at 65536, halves on overflo
 [`examples/generate.cpp`](examples/generate.cpp) is a complete program: `./build/generate path/to/Llama-3.2-1B "The capital of France is"`. The folder holds a model as downloaded from Hugging Face: `config.json`, `tokenizer.json` and `model.safetensors` or its shards.
 
 ```cpp
-auto model = load_llama("Llama-3.2-1B");                   // Llama, Mistral, Qwen2, Qwen3; load_gpt2 for GPT-2
+auto model = load_llama("Llama-3.2-1B");                   // Llama, Mistral; load_gpt2 for GPT-2
 auto tok = Tokenizer::from_file("Llama-3.2-1B/tokenizer.json");
 model.to(Device::CUDA);
 
@@ -666,7 +666,7 @@ auto one = io::SafeTensorsFile("model.safetensors").read("norm.gamma");  // or o
 
 ---
 
-## Modern LLM Research Primitives (LLaMA 3, Mistral, DeepSeek Stack)
+## Modern LLM Research Primitives (Llama 3, Mistral stack)
 
 `dummygrad` comes built-in with the complete modern LLM architectural stack:
 

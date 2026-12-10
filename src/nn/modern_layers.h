@@ -13,7 +13,7 @@
 
 // ============================================================================
 // 1. RMSNorm (Root Mean Square Layer Normalization)
-//    Used in LLaMA 1/2/3, Mistral, Gemma, DeepSeek, and modern LLMs.
+//    Used in Llama 1/2/3, Mistral, Gemma and most modern LLMs.
 //    Unlike standard LayerNorm, RMSNorm does not subtract the mean,
 //    yielding higher training throughput with identical convergence.
 // ============================================================================
@@ -187,7 +187,7 @@ public:
 
 // ============================================================================
 // 2. RoPE (Rotary Position Embeddings)
-//    Used across modern architectures (LLaMA 3, Gemma, Mistral, Falcon, Qwen)
+//    Used across modern architectures (Llama 3, Gemma, Mistral, Falcon)
 //    Applies continuous coordinate rotation to Query and Key representations.
 // ============================================================================
 

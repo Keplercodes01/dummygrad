@@ -5,7 +5,7 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 ## [Unreleased]
 
 ### Added
-- **Qwen3 models**: `load_llama` reads `model_type: qwen3` and `save_llama` writes it. `MultiHeadAttention::Options::qk_norm` (and `ModernTransformerConfig::qk_norm`) adds an RMSNorm over each head's queries and keys before RoPE.
+- **Query and key norms**: `MultiHeadAttention::Options::qk_norm` (and `ModernTransformerConfig::qk_norm`) adds an RMSNorm over each head's queries and keys before RoPE, a common fix for attention logits that grow during training.
 - **Activation checkpointing per block**: `ModernTransformerConfig::checkpoint_blocks` keeps only each block's input and recomputes the rest during backward, for less activation memory at the cost of one more forward pass. Same loss and gradients as without.
 
 ### Fixed
@@ -18,6 +18,7 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 - `examples/train_colab.cpp` moved from `src/`.
 
 ### Removed
+- **Qwen2 models** in `load_llama` and `save_llama`. `attention_bias` now means biases on all four attention projections, as in Llama.
 - **The Metal (`Device::MPS`) and TPU (`Device::TPU`) backends.** Neither ran matrix products: Metal had a few elementwise kernels, masks and AdamW, and the TPU backend ran five elementwise ops through XLA. Everything else went through the host, and no test covered either. `Device` is now `CPU` or `CUDA`; on Apple Silicon the CPU backend with Accelerate does the work. About 2,300 lines, plus the Objective-C++ build step and the `dl` link on every macOS build.
 - The `im2col` op (replaced by `unfold`, which also handles 1-D and 3-D inputs and dilation), its CUDA kernels, and the CUDA kernels of the old losses and the old AdamW.
 - `nn/conv1d.h` and `nn/conv2d.h`: `conv1d` and `conv2d` are now in `ops/conv_ops.h`, calling `conv_nd` directly. The unused `src/example_mars.cpp`.

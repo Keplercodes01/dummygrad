@@ -2,7 +2,7 @@
 // Models saved in the Hugging Face format: a folder with config.json and model.safetensors, or several
 // .safetensors files and model.safetensors.index.json.
 //
-//   auto model = load_llama("path/to/Llama-3.2-1B");   // Llama, Mistral and Qwen2 models
+//   auto model = load_llama("path/to/Llama-3.2-1B");   // Llama or Mistral
 //   model.to(Device::CUDA);
 //   auto gpt2 = load_gpt2("path/to/gpt2");
 //   save_llama(model, "my-model");                     // readable by transformers
@@ -107,9 +107,7 @@ inline void load_linear(Linear& l, const Checkpoint& c, const std::string& name,
 // The model a Llama-family config.json describes. max_seq_len limits the positions (0: the config's limit).
 inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_seq_len = 0) {
     const std::string type = c.get_string("model_type", "llama");
-    if (type != "llama" && type != "mistral" && type != "qwen2" && type != "qwen3") {
-        throw std::runtime_error("load_llama: model type \"" + type + "\" is not supported (llama, mistral, qwen2 and qwen3 are)");
-    }
+    if (type != "llama" && type != "mistral") throw std::runtime_error("load_llama: model type \"" + type + "\" is not supported (llama and mistral are)");
     const std::string act = c.get_string("hidden_act", "silu");
     if (act != "silu" && act != "swish") throw std::runtime_error("load_llama: activation \"" + act + "\" is not supported");
     ModernTransformerConfig m;
@@ -122,10 +120,8 @@ inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_se
     m.head_dim = (int)c.get_int("head_dim", 0);
     m.norm_eps = (float)c.get("rms_norm_eps", 1e-6);
     m.tie_embeddings = c.get_bool("tie_word_embeddings", false);
-    m.qkv_bias = c.get_bool("attention_bias", type == "qwen2");
-    m.out_bias = type == "qwen2" ? false : c.get_bool("attention_bias", false);
+    m.qkv_bias = m.out_bias = c.get_bool("attention_bias", false);  // all four projections, or none
     m.ffn_bias = c.get_bool("mlp_bias", false);
-    m.qk_norm = type == "qwen3";
 
     // Newer files keep all of RoPE in rope_parameters, older ones in rope_theta and rope_scaling
     const json::Value* rope = c.find("rope_parameters");
@@ -152,7 +148,7 @@ inline ModernTransformerConfig llama_config(const json::Value& c, int64_t max_se
     return m;
 }
 
-// A Llama, Mistral, Qwen2 or Qwen3 model in float32 on the CPU
+// A Llama or Mistral model in float32 on the CPU
 inline ModernTransformer load_llama(const std::string& dir, int64_t max_seq_len = 0) {
     auto config = llama_config(json::parse_file(dir + "/config.json"), max_seq_len);
     pretrained::Checkpoint c(dir);
@@ -171,15 +167,6 @@ inline ModernTransformer load_llama(const std::string& dir, int64_t max_seq_len 
         pretrained::load_linear(b.attn.W_k, c, p + "self_attn.k_proj", pretrained::rotary_order(m.n_kv_heads, m.head_dim));
         pretrained::load_linear(b.attn.W_v, c, p + "self_attn.v_proj");
         pretrained::load_linear(b.attn.W_o, c, p + "self_attn.o_proj");
-        if (b.attn.q_norm) {
-            // Per-head weights, reordered like the rows of q_proj and k_proj within each head
-            auto order = pretrained::rotary_order(1, m.head_dim);
-            for (auto [norm, name] : {std::make_pair(b.attn.q_norm.get(), "q_norm"), std::make_pair(b.attn.k_norm.get(), "k_norm")}) {
-                auto w = c.read(p + "self_attn." + name + ".weight", {m.head_dim});
-                for (int64_t k = 0; k < m.head_dim; ++k) norm->gamma->data_ptr<float>()[k] = w->data_ptr<float>()[order[(size_t)k]];
-                norm->gamma->storage->bump_version();
-            }
-        }
         pretrained::load_linear(b.ffn.w_gate, c, p + "mlp.gate_proj");
         pretrained::load_linear(b.ffn.w_up, c, p + "mlp.up_proj");
         pretrained::load_linear(b.ffn.w_down, c, p + "mlp.down_proj");
@@ -208,12 +195,9 @@ inline void save_llama(ModernTransformer& m, const std::string& dir) {
         out[name + ".bias"] = tb;
     };
     const auto& cfg = m.config;
-    // The only bias layouts config.json can express
-    bool qwen3 = cfg.qk_norm;
-    bool qwen = !qwen3 && cfg.qkv_bias && !cfg.out_bias;
-    if (qwen3 && (cfg.qkv_bias != cfg.out_bias || cfg.ffn_bias)) throw std::runtime_error("save_llama: Qwen3 has either all attention biases or none, and no MLP bias");
-    if (!qwen3 && !cfg.qkv_bias && cfg.out_bias) throw std::runtime_error("save_llama: a bias on the attention output alone has no Hugging Face equivalent");
-    if (qwen && cfg.ffn_bias) throw std::runtime_error("save_llama: these biases have no Hugging Face equivalent");
+    // What a Llama config.json can express
+    if (cfg.qkv_bias != cfg.out_bias) throw std::runtime_error("save_llama: Llama has biases on all four attention projections or on none");
+    if (cfg.qk_norm) throw std::runtime_error("save_llama: Llama has no query and key norms");
     out["model.embed_tokens.weight"] = host(m.token_emb.weight);
     if (m.lm_head) out["lm_head.weight"] = host(m.lm_head);
     out["model.norm.weight"] = host(m.rms_f.gamma);
@@ -226,15 +210,6 @@ inline void save_llama(ModernTransformer& m, const std::string& dir) {
         save_linear(b.attn.W_k, p + "self_attn.k_proj", pretrained::rotary_order(m.n_kv_heads, m.head_dim));
         save_linear(b.attn.W_v, p + "self_attn.v_proj");
         save_linear(b.attn.W_o, p + "self_attn.o_proj");
-        if (b.attn.q_norm) {
-            auto order = pretrained::rotary_order(1, m.head_dim);
-            for (auto [norm, name] : {std::make_pair(b.attn.q_norm.get(), "q_norm"), std::make_pair(b.attn.k_norm.get(), "k_norm")}) {
-                auto g = host(norm->gamma);
-                auto t = std::make_shared<Tensor>(std::vector<int64_t>{m.head_dim}, Device::CPU, DType::Float32, false);
-                for (int64_t k = 0; k < m.head_dim; ++k) t->data_ptr<float>()[order[(size_t)k]] = g->data_ptr<float>()[k];
-                out[p + "self_attn." + name + ".weight"] = t;
-            }
-        }
         save_linear(b.ffn.w_gate, p + "mlp.gate_proj");
         save_linear(b.ffn.w_up, p + "mlp.up_proj");
         save_linear(b.ffn.w_down, p + "mlp.down_proj");
@@ -244,8 +219,8 @@ inline void save_llama(ModernTransformer& m, const std::string& dir) {
     std::ostringstream os;
     os.precision(9);
     auto yes = [](bool v) { return v ? "true" : "false"; };
-    os << "{\n  \"architectures\": [\"" << (qwen3 ? "Qwen3ForCausalLM" : qwen ? "Qwen2ForCausalLM" : "LlamaForCausalLM") << "\"],\n"
-       << "  \"model_type\": \"" << (qwen3 ? "qwen3" : qwen ? "qwen2" : "llama") << "\",\n"
+    os << "{\n  \"architectures\": [\"LlamaForCausalLM\"],\n"
+       << "  \"model_type\": \"llama\",\n"
        << "  \"hidden_act\": \"silu\",\n"
        << "  \"vocab_size\": " << m.vocab_size << ",\n"
        << "  \"hidden_size\": " << m.d_model << ",\n"

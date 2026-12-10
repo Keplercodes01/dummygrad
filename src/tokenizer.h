@@ -1,6 +1,6 @@
 #pragma once
 // Byte-pair-encoding tokenizers: trained here, or read from a Hugging Face tokenizer.json (GPT-2, Llama, Mistral,
-// Qwen2 and others of their kind).
+// and others of their kind).
 //
 //   auto tok = Tokenizer::from_file("Llama-3.2-1B/tokenizer.json");
 //   auto ids = tok.encode("The capital of France is");

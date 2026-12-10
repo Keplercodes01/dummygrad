@@ -496,7 +496,7 @@ static Rows plain_attention(const Rows& q, const Rows& k, const Rows& v, int hea
 struct LlamaShape {
     int V = 11, D = 12, H = 4, KV = 2, HD = 4, F = 20, L = 2;
     double theta = 5000.0, eps = 1e-5;
-    bool tied = false, qkv_bias = false;
+    bool tied = false;
     std::function<double(double)> scale_freq = [](double f) { return f; };
 };
 // The forward pass of transformers' LlamaForCausalLM on its own weight layout: logits [time * vocab]
@@ -564,7 +564,6 @@ static Weights llama_weights(const LlamaShape& c) {
         add_weight(w, p + "self_attn.k_proj.weight", {c.KV * c.HD, c.D}, 0.4f);
         add_weight(w, p + "self_attn.v_proj.weight", {c.KV * c.HD, c.D}, 0.4f);
         add_weight(w, p + "self_attn.o_proj.weight", {c.D, c.H * c.HD}, 0.4f);
-        for (const char* n : {"q_proj", "k_proj", "v_proj"}) if (c.qkv_bias) add_weight(w, p + "self_attn." + n + ".bias", {(std::string(n) == "q_proj" ? c.H : c.KV) * c.HD});
         add_weight(w, p + "mlp.gate_proj.weight", {c.F, c.D});
         add_weight(w, p + "mlp.up_proj.weight", {c.F, c.D});
         add_weight(w, p + "mlp.down_proj.weight", {c.D, c.F});
@@ -615,17 +614,17 @@ static std::string llama_checkpoints() {
         }
     }
     {
-        // Qwen2: biases on the projections, a tied output, scaled RoPE
-        TempDir dir("qwen");
+        // Mistral: a tied output, scaled RoPE, and a sliding window it does not use
+        TempDir dir("mistral");
         LlamaShape c;
-        c.tied = c.qkv_bias = true;
+        c.tied = true;
         c.HD = 3 * 2;
         c.D = 24;
         c.scale_freq = [](double f) { return f / 4.0; };
         auto w = llama_weights(c);
         save_weights(w, dir.path + "/model.safetensors");
         write_file(dir.path + "/config.json",
-                   "{\"model_type\": \"qwen2\", \"vocab_size\": 11, \"hidden_size\": 24, \"intermediate_size\": 20, \"num_hidden_layers\": 2, \"num_attention_heads\": 4,"
+                   "{\"model_type\": \"mistral\", \"vocab_size\": 11, \"hidden_size\": 24, \"intermediate_size\": 20, \"num_hidden_layers\": 2, \"num_attention_heads\": 4,"
                    " \"num_key_value_heads\": 2, \"rms_norm_eps\": 1e-05, \"rope_theta\": 5000.0, \"rope_scaling\": {\"type\": \"linear\", \"factor\": 4.0},"
                    " \"max_position_embeddings\": 64, \"tie_word_embeddings\": true, \"use_sliding_window\": false, \"sliding_window\": 4}");
         auto model = load_llama(dir.path);
