@@ -8,7 +8,7 @@
 //   Estimators     discounted_returns, gae (and with it TD(lambda) returns)
 //   Losses         ppo_loss, dqn_loss, SAC's three (sac_*), squashed_gaussian
 //   Targets        soft_update, hard_update
-//   Language       Rollout / sample_group, token_log_probs_of, grpo_loss, bradley_terry_loss,
+//   Language       Rollout / sample_prompts / sample_group, token_log_probs_of, grpo_loss, bradley_terry_loss,
 //                  last_token_hidden, AdaptiveKLController
 //
 // PPO on a vector of environments, in outline:
@@ -611,44 +611,53 @@ inline TensorPtr sac_alpha_loss(const TensorPtr& log_alpha, const TensorPtr& log
 // Language models
 // ---------------------------------------------------------------------------------------------
 
-// G completions of one prompt, with a mask over the generated tokens (1 up to and including the first eos)
+// Sampled completions with a mask over the generated tokens (1 up to and including the end: eos or a stop
+// sequence). Rows are stored from position 0 and padded at the end, so an ordinary causal forward pass
+// scores them as if alone: padding only follows the tokens that count.
 struct Rollout {
-    TensorPtr ids;            // [G, prompt + generated]
-    TensorPtr response_mask;  // [G, prompt + generated]: 1 on generated tokens that count
-    int64_t prompt_len = 0;
-    std::vector<int64_t> lengths;  // generated tokens per row (eos included)
+    TensorPtr ids;                     // [rows, longest prompt + generated], padded at the end with options.pad
+    TensorPtr response_mask;           // same shape: 1 on generated tokens
+    std::vector<int64_t> prompt_lens;  // per row
+    std::vector<int64_t> lengths;      // generated tokens per row
+    int64_t group = 1;                 // rows b * group .. b * group + group - 1 share prompt b
+    // Rewards per row [rows] -> [prompts, group], the shape grpo_advantages takes
+    TensorPtr by_prompt(const TensorPtr& per_row) const { return reshape(per_row, {per_row->size() / group, group}); }
 };
+// `group` completions of each prompt (prompt-major rows), all prompts in one left-padded batch
+template <typename Model>
+Rollout sample_prompts(Model& model, const std::vector<std::vector<int64_t>>& prompts, int64_t group, const GenerateOptions& o) {
+    if (group < 1) throw std::invalid_argument("sample_prompts: group must be at least 1");
+    std::vector<std::vector<int64_t>> repeated;
+    for (const auto& p : prompts)
+        for (int64_t g = 0; g < group; ++g) repeated.push_back(p);
+    auto rows = generate_batch(model, repeated, o);
+    int64_t R = (int64_t)rows.size(), T = 0;
+    for (const auto& row : rows) T = std::max<int64_t>(T, (int64_t)row.size());
+    std::vector<float> ids((size_t)(R * T), (float)o.pad), mask((size_t)(R * T), 0.0f);
+    Rollout r;
+    r.group = group;
+    for (int64_t i = 0; i < R; ++i) {
+        const auto& row = rows[(size_t)i];
+        int64_t P = (int64_t)repeated[(size_t)i].size();
+        for (int64_t t = 0; t < (int64_t)row.size(); ++t) {
+            ids[(size_t)(i * T + t)] = (float)row[(size_t)t];
+            if (t >= P) mask[(size_t)(i * T + t)] = 1.0f;
+        }
+        r.prompt_lens.push_back(P);
+        r.lengths.push_back((int64_t)row.size() - P);
+    }
+    Device device = model.token_emb.weight->device;
+    r.ids = op_detail::from_values(ids, {R, T}, device);
+    r.response_mask = op_detail::from_values(mask, {R, T}, device);
+    return r;
+}
+// `group` completions of one prompt ([time] ids)
 template <typename Model>
 Rollout sample_group(Model& model, const TensorPtr& prompt, int64_t group, const GenerateOptions& o) {
     if (prompt->ndim() != 1) throw std::invalid_argument("sample_group: the prompt must be [time]");
-    int64_t P = prompt->shape[0];
-    auto batch = expand(unsqueeze(prompt, 0), {group, P});
-    Rollout r;
-    r.ids = generate(model, make_contiguous(batch), o);
-    r.prompt_len = P;
-    int64_t T = r.ids->shape[1];
-    auto ids = r.ids->to_vector();
-    std::vector<float> mask((size_t)(group * T), 0.0f);
-    for (int64_t g = 0; g < group; ++g) {
-        int64_t len = 0;
-        for (int64_t t = P; t < T; ++t) {
-            mask[(size_t)(g * T + t)] = 1.0f;
-            ++len;
-            int64_t tok = (int64_t)ids[(size_t)(g * T + t)];
-            if (std::find(o.eos.begin(), o.eos.end(), tok) != o.eos.end()) break;
-            bool stop = false;
-            for (const auto& s : o.stop_sequences) {
-                if (!s.empty() && len >= (int64_t)s.size() &&
-                    std::equal(s.begin(), s.end(), ids.begin() + g * T + t + 1 - (int64_t)s.size(), [](int64_t a, float b) { return a == (int64_t)b; })) {
-                    stop = true;
-                }
-            }
-            if (stop) break;
-        }
-        r.lengths.push_back(len);
-    }
-    r.response_mask = op_detail::from_values(mask, {group, T}, r.ids->device);
-    return r;
+    std::vector<int64_t> p;
+    for (float v : prompt->to_vector()) p.push_back((int64_t)v);
+    return sample_prompts(model, {p}, group, o);
 }
 // log p(token_t | tokens before) for t = 1 .. T-1 under the model at a sampling temperature (use the one the
 // tokens were drawn at), with the matching mask: logp, mask both [G, T - 1]

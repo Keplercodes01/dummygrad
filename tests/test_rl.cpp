@@ -308,6 +308,25 @@ std::string language_models() {
     auto [logp, lmask] = rl::token_log_probs_of(model, r, 1.5f);  // at the sampling temperature
     CHECK(shape_is(logp, {6, T - 1}));
     if (amax(logp)->item() > 1e-6f) return "log-probs above 0";
+    // Several prompts of different lengths: padded at the end, every row scores as it would alone
+    auto many = rl::sample_prompts(model, {{1, 2, 5, 4}, {7}}, 3, o);
+    CHECK(shape_is(many.by_prompt(zeros({6})), {2, 3}));
+    if (many.prompt_lens != std::vector<int64_t>{4, 4, 4, 1, 1, 1}) return "prompt lengths";
+    auto [all_lp, all_mask] = rl::token_log_probs_of(model, many);
+    int64_t W = many.ids->shape[1];
+    auto all_v = all_lp->to_vector(), mask_v = all_mask->to_vector();
+    for (int64_t row = 0; row < 6; ++row) {
+        int64_t len = many.prompt_lens[(size_t)row] + many.lengths[(size_t)row];
+        if (len < 2) continue;
+        rl::Rollout alone;
+        alone.ids = make_contiguous(narrow(narrow(many.ids, 0, row, 1), 1, 0, len));
+        alone.response_mask = make_contiguous(narrow(narrow(many.response_mask, 0, row, 1), 1, 0, len));
+        auto single = rl::token_log_probs_of(model, alone).first->to_vector();
+        for (int64_t t = 0; t < len - 1; ++t) {
+            if (mask_v[(size_t)(row * (W - 1) + t)] == 0) continue;
+            if (std::fabs(all_v[(size_t)(row * (W - 1) + t)] - single[(size_t)t]) > 1e-4f) return "padding changed row " + std::to_string(row);
+        }
+    }
     return "";
 }
 
