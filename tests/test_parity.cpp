@@ -1210,7 +1210,11 @@ std::string sequences_distances() {
     for (int i = 0; i < 4; ++i)
         for (int j = i + 1; j < 4; ++j) upper.push_back(full_d[(size_t)(i * 4 + j)]);
     CHECK(near(pdist(x), upper, 1e-5f));
-    CHECK(gradcheck([](const TensorList& in) { return pdist(in[0], 1.5f); }, {input({4, 3})}));
+    // p = 3 for the gradient check: |d|^p is smooth there, while p = 1.5 has an unbounded second derivative
+    // at d = 0, which random rows can come close to (finite differences then go wrong, not the gradient)
+    CHECK(gradcheck([](const TensorList& in) { return pdist(in[0], 3.0f); }, {input({4, 3})}));
+    auto full_15 = cdist(x, x, 1.5f)->to_vector();
+    CHECK(near(pdist(x, 1.5f), std::vector<float>{full_15[1], full_15[2], full_15[3], full_15[6], full_15[7], full_15[11]}, 1e-5f));
     return "";
 }
 
