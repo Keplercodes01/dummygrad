@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # GitHub-hosted runners have no NVIDIA GPU, so CI covers the CPU backend (and the
-  # Metal build on macOS). CUDA is verified with notebooks/dummygrad_colab.ipynb.
+  # GitHub-hosted runners have no NVIDIA GPU: the test suites run on the CPU backend, and the
+  # CUDA job below only compiles. GPU tests run on Kaggle or Colab.
   build-test:
     name: ${{ matrix.os }} (CPU)
     runs-on: ${{ matrix.os }}

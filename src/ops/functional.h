@@ -14,8 +14,6 @@ inline void check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
 }
 #endif
-#include "metal/metal_backend.h"
-#include "tpu/tpu_runner.h"
 
 #include "cpu/cpu_gemm.h"
 #include "fn_node.h"
@@ -128,11 +126,6 @@ inline bool native_half(const std::shared_ptr<Tensor>& a) {
 }
 inline std::shared_ptr<Tensor> native_input(const std::shared_ptr<Tensor>& a) { return native_half(a) ? a : float32_input(a); }
 
-// A TPU op writes its result to a TPU buffer only; mirror it into the tensor's host memory, which is
-// the authoritative copy every other op reads (see host_written in ops.cpp)
-inline void sync_tpu_result(const std::shared_ptr<Tensor>& t) {
-    PJRTTPUManager::get().copy_to_host(*t->storage->tpu_handle, t->data_ptr<void>(), (size_t)t->size() * dtype_size(t->dtype));
-}
 
 // ========================================
 // From activations.h
@@ -382,10 +375,6 @@ struct SigmoidBackward : public Node {
             return {da};
         }
 #endif
-        if (out_val->device == Device::MPS) {
-            MetalBackend::get().sigmoid_backward(out_val->data_ptr<float>(), grad->data_ptr<float>(), da->data_ptr<float>(), out_val->size());
-            return {da};
-        }
         const float* g_ptr = grad->data_ptr<float>();
         const float* o_ptr = out_val->data_ptr<float>();
         float* da_ptr = da->data_ptr<float>();
@@ -416,25 +405,6 @@ inline std::shared_ptr<Tensor> sigmoid(const std::shared_ptr<Tensor>& a_in) {
         return out;
     }
 #endif
-    if (a->device == Device::MPS) {
-        MetalBackend::get().sigmoid_forward(a->data_ptr<float>(), out->data_ptr<float>(), a->size());
-        if (req_grad) {
-            auto grad_fn = std::make_shared<SigmoidBackward>(saved_output(out));
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-    if (a->device == Device::TPU && a->storage->tpu_handle) {
-        out->storage->tpu_handle = TPUEngine::get().sigmoid(a->storage->tpu_handle, a->shape, a->dtype);
-        sync_tpu_result(out);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<SigmoidBackward>(saved_output(out));
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
     const float* a_ptr = a->data_ptr<float>();
     float* out_ptr = out->data_ptr<float>();
     int64_t size = a->size();
@@ -472,10 +442,6 @@ struct SiluBackward : public Node {
             return {da};
         }
 #endif
-        if (a->device == Device::MPS) {
-            MetalBackend::get().silu_backward(a->data_ptr<float>(), grad->data_ptr<float>(), da->data_ptr<float>(), a->size());
-            return {da};
-        }
         const float* g_ptr = grad->data_ptr<float>();
         const float* a_ptr = a->data_ptr<float>();
         float* da_ptr = da->data_ptr<float>();
@@ -507,25 +473,6 @@ inline std::shared_ptr<Tensor> silu(const std::shared_ptr<Tensor>& a_in) {
         return out;
     }
 #endif
-    if (a->device == Device::MPS) {
-        MetalBackend::get().silu_forward(a->data_ptr<float>(), out->data_ptr<float>(), a->size());
-        if (req_grad) {
-            auto grad_fn = std::make_shared<SiluBackward>(a);
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-    if (a->device == Device::TPU && a->storage->tpu_handle) {
-        out->storage->tpu_handle = TPUEngine::get().silu(a->storage->tpu_handle, a->shape, a->dtype);
-        sync_tpu_result(out);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<SiluBackward>(a);
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
     const float* a_ptr = a->data_ptr<float>();
     float* out_ptr = out->data_ptr<float>();
     int64_t size = a->size();
@@ -570,10 +517,6 @@ struct LeakyReluBackward : public Node {
             return {da};
         }
 #endif
-        if (a->device == Device::MPS) {
-            MetalBackend::get().leaky_relu_backward(a->data_ptr<float>(), grad->data_ptr<float>(), da->data_ptr<float>(), a->size(), negative_slope);
-            return {da};
-        }
         const float* g_ptr = grad->data_ptr<float>();
         const float* a_ptr = a->data_ptr<float>();
         float* da_ptr = da->data_ptr<float>();
@@ -604,25 +547,6 @@ inline std::shared_ptr<Tensor> leaky_relu(const std::shared_ptr<Tensor>& a_in, f
         return out;
     }
 #endif
-    if (a->device == Device::MPS) {
-        MetalBackend::get().leaky_relu_forward(a->data_ptr<float>(), out->data_ptr<float>(), a->size(), negative_slope);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<LeakyReluBackward>(a, negative_slope);
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-    if (a->device == Device::TPU && a->storage->tpu_handle) {
-        out->storage->tpu_handle = TPUEngine::get().leaky_relu(a->storage->tpu_handle, a->shape, negative_slope, a->dtype);
-        sync_tpu_result(out);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<LeakyReluBackward>(a, negative_slope);
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
     const float* a_ptr = a->data_ptr<float>();
     float* out_ptr = out->data_ptr<float>();
     int64_t size = a->size();
@@ -1037,311 +961,11 @@ inline std::shared_ptr<Tensor> silu_mul(const std::shared_ptr<Tensor>& g_in, con
 }
 
 // ========================================
-// From concat.h
-// ========================================
-#pragma once 
-
-#ifdef USE_CUDA
-// Device-to-device copy of `rows` rows of `width` bytes between buffers with the given row pitches
-inline void copy_rows_cuda(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows) {
-    if (width == 0 || rows == 0) return;
-    check_cuda(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, rows, cudaMemcpyDeviceToDevice), "concat");
-}
-#endif
-
-// --- CONCAT BACKWARD NODE ---
-struct ConcatBackward : public Node {
-    inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
-    std::vector<int64_t> a_shape, b_shape;
-    int axis, r_a, c_a, r_b, c_b, r_out, c_out, batch_size;
-
-    ConcatBackward(const std::vector<int64_t>& a_shape, const std::vector<int64_t>& b_shape,
-                   int axis, int r_a, int c_a, int r_b, int c_b, int r_out, int c_out, int batch_size)
-        : a_shape(a_shape), b_shape(b_shape), axis(axis), r_a(r_a), c_a(c_a), r_b(r_b), c_b(c_b),
-          r_out(r_out), c_out(c_out), batch_size(batch_size) {}
-
-    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        if (grads.empty() || !grads[0]) return {nullptr, nullptr};
-        std::shared_ptr<Tensor> self_grad = grads[0];
-        Device dev = self_grad->device;
-#ifdef USE_CUDA
-        if (dev == Device::CUDA) {
-            // Each input's block of every output row (axis 0: per batch; axis 1: per row), copied back out
-            auto ga = std::make_shared<Tensor>(a_shape, Device::CUDA, DType::Float32, false);
-            auto gb = std::make_shared<Tensor>(b_shape, Device::CUDA, DType::Float32, false);
-            const char* g = self_grad->data_ptr<char>();
-            size_t f = sizeof(float);
-            if (axis == 0) {
-                size_t out_row = (size_t)r_out * c_out * f, a_row = (size_t)r_a * c_a * f, b_row = (size_t)r_b * c_b * f;
-                copy_rows_cuda(ga->data_ptr<void>(), a_row, g, out_row, a_row, batch_size);
-                copy_rows_cuda(gb->data_ptr<void>(), b_row, g + a_row, out_row, b_row, batch_size);
-            } else {
-                size_t out_row = (size_t)c_out * f, a_row = (size_t)c_a * f, b_row = (size_t)c_b * f;
-                copy_rows_cuda(ga->data_ptr<void>(), a_row, g, out_row, a_row, (size_t)batch_size * r_a);
-                copy_rows_cuda(gb->data_ptr<void>(), b_row, g + a_row, out_row, b_row, (size_t)batch_size * r_b);
-            }
-            return {ga, gb};
-        }
-#endif
-        auto sg_cpu = (dev == Device::CPU) ? self_grad : self_grad->cpu();
-        auto ga = std::make_shared<Tensor>(a_shape, Device::CPU, sg_cpu->dtype, false);
-        auto gb = std::make_shared<Tensor>(b_shape, Device::CPU, sg_cpu->dtype, false);
-
-        const float* sg_ptr = sg_cpu->data_ptr<float>();
-        float* ga_ptr = ga->data_ptr<float>();
-        float* gb_ptr = gb->data_ptr<float>();
-
-        if (axis == 0) {
-            for (int batch = 0; batch < batch_size; batch++) {
-                for (int i = 0; i < r_a; i++) {
-                    for (int j = 0; j < c_a; j++) {
-                        ga_ptr[batch * r_a * c_a + i * c_a + j] = sg_ptr[batch * r_out * c_out + i * c_out + j];
-                    }
-                }
-                for (int i = 0; i < r_b; i++) {
-                    for (int j = 0; j < c_b; j++) {
-                        gb_ptr[batch * r_b * c_b + i * c_b + j] = sg_ptr[batch * r_out * c_out + (r_a + i) * c_out + j];
-                    }
-                }
-            }
-        } else {
-            for (int batch = 0; batch < batch_size; batch++) {
-                for (int i = 0; i < r_a; i++) {
-                    for (int j = 0; j < c_a; j++) {
-                        ga_ptr[batch * r_a * c_a + i * c_a + j] = sg_ptr[batch * r_out * c_out + i * c_out + j];
-                    }
-                }
-                for (int i = 0; i < r_b; i++) {
-                    for (int j = 0; j < c_b; j++) {
-                        gb_ptr[batch * r_b * c_b + i * c_b + j] = sg_ptr[batch * r_out * c_out + i * c_out + (c_a + j)];
-                    }
-                }
-            }
-        }
-        return {(dev == Device::CPU) ? ga : ga->to(dev),
-                (dev == Device::CPU) ? gb : gb->to(dev)};
-    }
-};
-
-// concatenation
-inline std::shared_ptr<Tensor> concat(const std::shared_ptr<Tensor>& a_in,
-                                       const std::shared_ptr<Tensor>& b_in, int axis) {
-    DG_PROFILE_OP("concat");
-    auto a = contiguous(float32_input(a_in));
-    auto b = contiguous(float32_input(b_in));
-    if (!a || !b) {
-        throw std::invalid_argument("concat: input tensors cannot be null");
-    }
-    int ndim = a->shape.size();
-    if (ndim < 2 || (int)b->shape.size() != ndim) {
-        throw std::invalid_argument("concat requires tensors with matching ndim >= 2");
-    }
-    if (axis != 0 && axis != 1) {
-        throw std::invalid_argument("concat: axis must be 0 (row/seq) or 1 (column/feature)");
-    }
-    if (a->device != b->device) {
-        throw std::runtime_error("concat: device mismatch");
-    }
-    int r_a = a->shape[ndim - 2];
-    int c_a = a->shape[ndim - 1];
-    int r_b = b->shape[ndim - 2];
-    int c_b = b->shape[ndim - 1];
-
-    for (int i = 0; i < ndim - 2; i++) {
-        if (a->shape[i] != b->shape[i]) {
-            throw std::invalid_argument("concat: batch dimension mismatch at dim " + std::to_string(i));
-        }
-    }
-    if (axis == 0 && c_a != c_b) {
-        throw std::invalid_argument("concat: column dimension mismatch for axis 0 concatenation");
-    }
-    if (axis == 1 && r_a != r_b) {
-        throw std::invalid_argument("concat: row dimension mismatch for axis 1 concatenation");
-    }
-
-    int batch_size = 1;
-    for (int i = 0; i < ndim - 2; i++) { batch_size *= a->shape[i]; }
-
-    std::vector<int64_t> out_shape = a->shape;
-    axis == 0 ? out_shape[ndim - 2] = r_a + r_b : out_shape[ndim - 1] = c_a + c_b;
-
-    bool req_grad = grad_enabled() && (a->requires_grad || b->requires_grad);
-    Device dev = a->device;
-    int r_out = out_shape[ndim - 2];
-    int c_out = out_shape[ndim - 1];
-#ifdef USE_CUDA
-    if (dev == Device::CUDA) {
-        auto out = std::make_shared<Tensor>(out_shape, Device::CUDA, DType::Float32, req_grad);
-        char* o = out->data_ptr<char>();
-        size_t f = sizeof(float);
-        if (axis == 0) {
-            size_t out_row = (size_t)r_out * c_out * f, a_row = (size_t)r_a * c_a * f, b_row = (size_t)r_b * c_b * f;
-            copy_rows_cuda(o, out_row, a->data_ptr<void>(), a_row, a_row, batch_size);
-            copy_rows_cuda(o + a_row, out_row, b->data_ptr<void>(), b_row, b_row, batch_size);
-        } else {
-            size_t out_row = (size_t)c_out * f, a_row = (size_t)c_a * f, b_row = (size_t)c_b * f;
-            copy_rows_cuda(o, out_row, a->data_ptr<void>(), a_row, a_row, (size_t)batch_size * r_a);
-            copy_rows_cuda(o + a_row, out_row, b->data_ptr<void>(), b_row, b_row, (size_t)batch_size * r_b);
-        }
-        if (req_grad) {
-            auto grad_fn = std::make_shared<ConcatBackward>(a->shape, b->shape, axis, r_a, c_a, r_b, c_b, r_out, c_out, batch_size);
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            grad_fn->add_next_edge(get_grad_edge(b).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-#endif
-    auto a_cpu = (dev == Device::CPU) ? a : a->cpu();
-    auto b_cpu = (dev == Device::CPU) ? b : b->cpu();
-    auto out_cpu = std::make_shared<Tensor>(out_shape, Device::CPU, a_cpu->dtype, false);
-
-    const float* a_ptr = a_cpu->data_ptr<float>();
-    const float* b_ptr = b_cpu->data_ptr<float>();
-    float* out_ptr = out_cpu->data_ptr<float>();
-
-    if (axis == 0) {
-        for (int batch = 0; batch < batch_size; batch++) {
-            for (int i = 0; i < r_a; i++) {
-                for (int j = 0; j < c_a; j++) {
-                    out_ptr[batch * r_out * c_out + i * c_out + j] = a_ptr[batch * r_a * c_a + i * c_a + j];
-                }
-            }
-            for (int i = 0; i < r_b; i++) {
-                for (int j = 0; j < c_b; j++) {
-                    out_ptr[batch * r_out * c_out + (r_a + i) * c_out + j] = b_ptr[batch * r_b * c_b + i * c_b + j];
-                }
-            }
-        }
-    } else {
-        for (int batch = 0; batch < batch_size; batch++) {
-            for (int i = 0; i < r_a; i++) {
-                for (int j = 0; j < c_a; j++) {
-                    out_ptr[batch * r_out * c_out + i * c_out + j] = a_ptr[batch * r_a * c_a + i * c_a + j];
-                }
-            }
-            for (int i = 0; i < r_b; i++) {
-                for (int j = 0; j < c_b; j++) {
-                    out_ptr[batch * r_out * c_out + i * c_out + (c_a + j)] = b_ptr[batch * r_b * c_b + i * c_b + j];
-                }
-            }
-        }
-    }
-
-    auto out = (dev == Device::CPU) ? out_cpu : out_cpu->to(dev);
-    out->requires_grad = req_grad;
-
-    if (req_grad) {
-        auto grad_fn = std::make_shared<ConcatBackward>(a->shape, b->shape, axis, r_a, c_a, r_b, c_b, r_out, c_out, batch_size);
-        grad_fn->add_next_edge(get_grad_edge(a).function);
-        grad_fn->add_next_edge(get_grad_edge(b).function);
-        out->grad_fn = grad_fn;
-    }
-
-    return out;
-}
-
-// ========================================
 // From loss.h
 // ========================================
 #pragma once 
 
-// --- CROSS ENTROPY BACKWARD NODE ---
-struct CrossEntropyBackward : public Node {
-    inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
-    std::shared_ptr<Tensor> pred, target;
-    int n, num_samples;
-    CrossEntropyBackward(std::shared_ptr<Tensor> pred, std::shared_ptr<Tensor> target, int n, int num_samples = 0)
-        : pred(pred), target(target), n(n), num_samples(num_samples > 0 ? num_samples : n) {}
-
-    void release_variables() override {
-        pred.reset();
-        target.reset();
-    }
-
-    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        if (grads.empty() || !grads[0] || !pred || !target) return {nullptr};
-        std::shared_ptr<Tensor> self_grad = grads[0];
-        Device dev = self_grad->device;
-#ifdef USE_CUDA
-        if (pred->device == Device::CUDA) {
-            auto grad_pred = std::make_shared<Tensor>(pred->shape, Device::CUDA, DType::Float32, false);
-            cuda::pointwise_loss_backward(2, pred->data_ptr<float>(), target->data_ptr<float>(), self_grad->data_ptr<float>(),
-                                          grad_pred->data_ptr<float>(), n, (float)num_samples);
-            return {grad_pred};
-        }
-#endif
-        auto sg_cpu = (dev == Device::CPU) ? self_grad : self_grad->cpu();
-        auto p_cpu = (pred->device == Device::CPU) ? pred : pred->cpu();
-        auto t_cpu = (target->device == Device::CPU) ? target : target->cpu();
-        auto grad_pred = std::make_shared<Tensor>(p_cpu->shape, Device::CPU, p_cpu->dtype, false);
-        grad_pred->fill_(0.0f);
-        const float* p_ptr = p_cpu->data_ptr<float>();
-        const float* t_ptr = t_cpu->data_ptr<float>();
-        float* gp_ptr = grad_pred->data_ptr<float>();
-        float g_val = sg_cpu->data_ptr<float>()[0];
-
-        for (int i = 0; i < n; i++) {
-            gp_ptr[i] = -(t_ptr[i] / ((p_ptr[i] + 1e-8f) * num_samples)) * g_val;
-        }
-        return {(dev == Device::CPU) ? grad_pred : grad_pred->to(dev)};
-    }
-};
-
-// cross_entropy
-inline std::shared_ptr<Tensor> cross_entropy(const std::shared_ptr<Tensor>& pred_in, const std::shared_ptr<Tensor>& target_in) {
-    DG_PROFILE_OP("cross_entropy");
-    auto pred = contiguous(float32_input(pred_in));
-    auto target = contiguous(float32_input(target_in));
-    if (pred->shape != target->shape) {
-        throw std::runtime_error("The shape of your prediction and target doesn't match man..");
-    }
-
-    int n = static_cast<int>(pred->size());
-    int V = pred->shape.empty() ? 1 : static_cast<int>(pred->shape.back());
-    int num_samples = (V > 0 && pred->ndim() >= 2) ? (n / V) : n;
-    if (num_samples <= 0) num_samples = 1;
-
-    Device dev = pred->device;
-#ifdef USE_CUDA
-    if (dev == Device::CUDA) {
-        if (target->device != Device::CUDA) throw std::invalid_argument("cross_entropy: prediction and target are on different devices");
-        bool req_grad = needs_grad(pred);
-        auto out = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::CUDA, DType::Float32, req_grad);
-        cuda::pointwise_loss_forward(2, pred->data_ptr<float>(), target->data_ptr<float>(), out->data_ptr<float>(), n,
-                                     (float)num_samples);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<CrossEntropyBackward>(pred, target, n, num_samples);
-            grad_fn->add_next_edge(get_grad_edge(pred).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-#endif
-    auto p_cpu = (dev == Device::CPU) ? pred : pred->cpu();
-    auto t_cpu = (target->device == Device::CPU) ? target : target->cpu();
-    const float* p_ptr = p_cpu->data_ptr<float>();
-    const float* t_ptr = t_cpu->data_ptr<float>();
-
-    float sum_loss = 0.0f;
-    for (int i = 0; i < n; i++) {
-        sum_loss -= t_ptr[i] * std::log(p_ptr[i] + 1e-8f);
-    }
-
-    bool req_grad = grad_enabled() && (pred->requires_grad);
-    auto out_cpu = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::CPU, pred->dtype, false);
-    out_cpu->data_ptr<float>()[0] = sum_loss / static_cast<float>(num_samples);
-    auto out = (dev == Device::CPU) ? out_cpu : out_cpu->to(dev);
-    out->requires_grad = req_grad;
-
-    if (req_grad) {
-        auto grad_fn = std::make_shared<CrossEntropyBackward>(pred, target, n, num_samples);
-        grad_fn->add_next_edge(get_grad_edge(pred).function);
-        out->grad_fn = grad_fn;
-    }
-
-    return out;
-}
+// cross_entropy (probabilities against target probabilities) is in loss_ops.h
 
 // Mean cross entropy between logits [..., vocab] and integer class ids (stored as floats), with
 // a numerically stable log-sum-exp. Rows whose target equals ignore_index are excluded from the
@@ -1486,250 +1110,7 @@ inline std::shared_ptr<Tensor> fused_cross_entropy(const std::shared_ptr<Tensor>
     return out;
 }
 
-// --- MSE BACKWARD NODE ---
-struct MseBackward : public Node {
-    inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
-    std::shared_ptr<Tensor> pred, target;
-    int n;
-    MseBackward(std::shared_ptr<Tensor> pred, std::shared_ptr<Tensor> target, int n)
-        : pred(pred), target(target), n(n) {}
-
-    void release_variables() override {
-        pred.reset();
-        target.reset();
-    }
-
-    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        if (grads.empty() || !grads[0] || !pred || !target) return {nullptr};
-        std::shared_ptr<Tensor> self_grad = grads[0];
-        Device dev = self_grad->device;
-#ifdef USE_CUDA
-        if (pred->device == Device::CUDA) {
-            auto grad_pred = std::make_shared<Tensor>(pred->shape, Device::CUDA, DType::Float32, false);
-            cuda::pointwise_loss_backward(0, pred->data_ptr<float>(), target->data_ptr<float>(), self_grad->data_ptr<float>(),
-                                          grad_pred->data_ptr<float>(), pred->size(), (float)n);
-            return {grad_pred};
-        }
-#endif
-        auto sg_cpu = (dev == Device::CPU) ? self_grad : self_grad->cpu();
-        float g_val = sg_cpu->data_ptr<float>()[0];
-
-        if (pred->device == Device::MPS) {
-            auto grad_pred = std::make_shared<Tensor>(pred->shape, pred->device, pred->dtype, false);
-            grad_pred->fill_(0.0f);
-            float scale = (2.0f / static_cast<float>(n)) * g_val;
-            MetalBackend::get().mse_backward(pred->data_ptr<float>(), target->data_ptr<float>(), grad_pred->data_ptr<float>(), n, scale);
-            return {grad_pred};
-        }
-
-        auto p_cpu = (pred->device == Device::CPU) ? pred : pred->cpu();
-        auto t_cpu = (target->device == Device::CPU) ? target : target->cpu();
-        auto grad_pred = std::make_shared<Tensor>(p_cpu->shape, Device::CPU, p_cpu->dtype, false);
-        grad_pred->fill_(0.0f);
-
-        const float* p_ptr = p_cpu->data_ptr<float>();
-        const float* t_ptr = t_cpu->data_ptr<float>();
-        float* gp_ptr = grad_pred->data_ptr<float>();
-
-        const int count = n;
-        host_loop(count, [=](int64_t i) { gp_ptr[i] = (2.0f * (p_ptr[i] - t_ptr[i]) / count) * g_val; });
-        return {(dev == Device::CPU) ? grad_pred : grad_pred->to(dev)};
-    }
-};
-
-// mse
-inline std::shared_ptr<Tensor> mse(const std::shared_ptr<Tensor>& pred_in, const std::shared_ptr<Tensor>& target_in) {
-    DG_PROFILE_OP("mse");
-    auto pred = contiguous(float32_input(pred_in));
-    auto target = contiguous(float32_input(target_in));
-    if (pred->shape != target->shape) {
-        throw std::runtime_error("The shape of your prediction and target doesn't match man..");
-    }
-
-    int n = static_cast<int>(pred->size());
-
-    if (pred->device == Device::TPU && pred->storage->tpu_handle && target->storage->tpu_handle) {
-        bool req_grad = grad_enabled() && (pred->requires_grad);
-        auto out = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::TPU, pred->dtype, req_grad);
-        out->storage->tpu_handle = TPUEngine::get().mse(pred->storage->tpu_handle, target->storage->tpu_handle, pred->shape, pred->dtype);
-        sync_tpu_result(out);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<MseBackward>(pred, target, n);
-            grad_fn->add_next_edge(get_grad_edge(pred).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-#ifdef USE_CUDA
-    if (pred->device == Device::CUDA) {
-        if (target->device != Device::CUDA) throw std::invalid_argument("mse: prediction and target are on different devices");
-        bool req_grad = needs_grad(pred);
-        auto out = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::CUDA, DType::Float32, req_grad);
-        cuda::pointwise_loss_forward(0, pred->data_ptr<float>(), target->data_ptr<float>(), out->data_ptr<float>(),
-                                     pred->size(), (float)n);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<MseBackward>(pred, target, n);
-            grad_fn->add_next_edge(get_grad_edge(pred).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-#endif
-
-    Device dev = pred->device;
-    auto p_cpu = (dev == Device::CPU) ? pred : pred->cpu();
-    auto t_cpu = (target->device == Device::CPU) ? target : target->cpu();
-    const float* p_ptr = p_cpu->data_ptr<float>();
-    const float* t_ptr = t_cpu->data_ptr<float>();
-
-    float sq_sum = (float)parallel_sum(n, [&](int64_t b, int64_t e) {
-        float acc = 0.0f;
-        for (int64_t i = b; i < e; ++i) acc += (p_ptr[i] - t_ptr[i]) * (p_ptr[i] - t_ptr[i]);
-        return acc;
-    });
-
-    bool req_grad = grad_enabled() && (pred->requires_grad);
-    auto out_cpu = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::CPU, pred->dtype, false);
-    out_cpu->data_ptr<float>()[0] = sq_sum / n;
-    auto out = (dev == Device::CPU) ? out_cpu : out_cpu->to(dev);
-    out->requires_grad = req_grad;
-
-    if (req_grad) {
-        auto grad_fn = std::make_shared<MseBackward>(pred, target, n);
-        grad_fn->add_next_edge(get_grad_edge(pred).function);
-        out->grad_fn = grad_fn;
-    }
-
-    return out;
-}
-
-// --- L1 LOSS (MAE) BACKWARD NODE ---
-struct L1LossBackward : public Node {
-    inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
-    std::shared_ptr<Tensor> pred, target;
-    int n;
-    L1LossBackward(std::shared_ptr<Tensor> pred, std::shared_ptr<Tensor> target, int n)
-        : pred(pred), target(target), n(n) {}
-
-    void release_variables() override {
-        pred.reset();
-        target.reset();
-    }
-
-    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        if (grads.empty() || !grads[0] || !pred || !target) return {nullptr};
-        std::shared_ptr<Tensor> self_grad = grads[0];
-        Device dev = self_grad->device;
-#ifdef USE_CUDA
-        if (pred->device == Device::CUDA) {
-            auto grad_pred = std::make_shared<Tensor>(pred->shape, Device::CUDA, DType::Float32, false);
-            cuda::pointwise_loss_backward(1, pred->data_ptr<float>(), target->data_ptr<float>(), self_grad->data_ptr<float>(),
-                                          grad_pred->data_ptr<float>(), pred->size(), (float)n);
-            return {grad_pred};
-        }
-#endif
-        auto sg_cpu = (dev == Device::CPU) ? self_grad : self_grad->cpu();
-        float g_val = sg_cpu->data_ptr<float>()[0];
-
-        if (pred->device == Device::MPS) {
-            auto grad_pred = std::make_shared<Tensor>(pred->shape, pred->device, pred->dtype, false);
-            grad_pred->fill_(0.0f);
-            float scale = (1.0f / static_cast<float>(n)) * g_val;
-            MetalBackend::get().l1_loss_backward(pred->data_ptr<float>(), target->data_ptr<float>(), grad_pred->data_ptr<float>(), n, scale);
-            return {grad_pred};
-        }
-
-        auto p_cpu = (pred->device == Device::CPU) ? pred : pred->cpu();
-        auto t_cpu = (target->device == Device::CPU) ? target : target->cpu();
-        auto grad_pred = std::make_shared<Tensor>(p_cpu->shape, Device::CPU, p_cpu->dtype, false);
-        grad_pred->fill_(0.0f);
-
-        const float* p_ptr = p_cpu->data_ptr<float>();
-        const float* t_ptr = t_cpu->data_ptr<float>();
-        float* gp_ptr = grad_pred->data_ptr<float>();
-
-        for (int i = 0; i < n; i++) {
-            float diff = p_ptr[i] - t_ptr[i];
-            float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
-            gp_ptr[i] = (sgn / static_cast<float>(n)) * g_val;
-        }
-        return {(dev == Device::CPU) ? grad_pred : grad_pred->to(dev)};
-    }
-};
-
-// l1_loss (MAE - Mean Absolute Error)
-inline std::shared_ptr<Tensor> l1_loss(const std::shared_ptr<Tensor>& pred_in, const std::shared_ptr<Tensor>& target_in) {
-    DG_PROFILE_OP("l1_loss");
-    auto pred = contiguous(float32_input(pred_in));
-    auto target = contiguous(float32_input(target_in));
-    if (pred->shape != target->shape) {
-        throw std::runtime_error("The shape of your prediction and target doesn't match man..");
-    }
-
-    int n = static_cast<int>(pred->size());
-
-    if (pred->device == Device::TPU && pred->storage->tpu_handle && target->storage->tpu_handle) {
-        bool req_grad = grad_enabled() && (pred->requires_grad);
-        auto out = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::TPU, pred->dtype, req_grad);
-        out->storage->tpu_handle = TPUEngine::get().l1_loss(pred->storage->tpu_handle, target->storage->tpu_handle, pred->shape, pred->dtype);
-        sync_tpu_result(out);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<L1LossBackward>(pred, target, n);
-            grad_fn->add_next_edge(get_grad_edge(pred).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-#ifdef USE_CUDA
-    if (pred->device == Device::CUDA) {
-        if (target->device != Device::CUDA) throw std::invalid_argument("l1_loss: prediction and target are on different devices");
-        bool req_grad = needs_grad(pred);
-        auto out = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::CUDA, DType::Float32, req_grad);
-        cuda::pointwise_loss_forward(1, pred->data_ptr<float>(), target->data_ptr<float>(), out->data_ptr<float>(),
-                                     pred->size(), (float)n);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<L1LossBackward>(pred, target, n);
-            grad_fn->add_next_edge(get_grad_edge(pred).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
-#endif
-
-    Device dev = pred->device;
-    auto p_cpu = (dev == Device::CPU) ? pred : pred->cpu();
-    auto t_cpu = (target->device == Device::CPU) ? target : target->cpu();
-    const float* p_ptr = p_cpu->data_ptr<float>();
-    const float* t_ptr = t_cpu->data_ptr<float>();
-
-    float abs_sum = (float)parallel_sum(n, [&](int64_t b, int64_t e) {
-        float acc = 0.0f;
-        for (int64_t i = b; i < e; ++i) acc += std::fabs(p_ptr[i] - t_ptr[i]);
-        return acc;
-    });
-
-    bool req_grad = grad_enabled() && (pred->requires_grad);
-    auto out_cpu = std::make_shared<Tensor>(std::vector<int64_t>{1, 1}, Device::CPU, pred->dtype, false);
-    out_cpu->data_ptr<float>()[0] = abs_sum / static_cast<float>(n);
-    auto out = (dev == Device::CPU) ? out_cpu : out_cpu->to(dev);
-    out->requires_grad = req_grad;
-
-    if (req_grad) {
-        auto grad_fn = std::make_shared<L1LossBackward>(pred, target, n);
-        grad_fn->add_next_edge(get_grad_edge(pred).function);
-        out->grad_fn = grad_fn;
-    }
-
-    return out;
-}
-
-inline std::shared_ptr<Tensor> l1loss(const std::shared_ptr<Tensor>& pred, const std::shared_ptr<Tensor>& target) {
-    return l1_loss(pred, target);
-}
-
-inline std::shared_ptr<Tensor> mae(const std::shared_ptr<Tensor>& pred, const std::shared_ptr<Tensor>& target) {
-    return l1_loss(pred, target);
-}
+// mse, l1_loss, mae and l1loss are in loss_ops.h
 
 // ========================================
 // From masking.h
@@ -1751,13 +1132,6 @@ struct CausalMaskBackward : public Node {
             return {ga};
         }
 #endif
-        // The Metal kernel handles square scores only
-        if (self_grad->device == Device::MPS && r == c) {
-            auto ga = std::make_shared<Tensor>(self_grad->shape, self_grad->device, self_grad->dtype, false);
-            ga->fill_(0.0f);
-            MetalBackend::get().causal_mask_backward(self_grad->data_ptr<float>(), ga->data_ptr<float>(), batch_size, r);
-            return {ga};
-        }
 
         Device dev = self_grad->device;
         auto sg_cpu = (dev == Device::CPU) ? self_grad : self_grad->cpu();
@@ -1803,15 +1177,6 @@ inline std::shared_ptr<Tensor> causal_mask(const std::shared_ptr<Tensor>& a_in) 
         return out;
     }
 #endif
-    if (a->device == Device::MPS && r == c) {
-        MetalBackend::get().causal_mask(a->data_ptr<float>(), out->data_ptr<float>(), batch_size, r);
-        if (req_grad) {
-            auto grad_fn = std::make_shared<CausalMaskBackward>(r, c, batch_size);
-            grad_fn->add_next_edge(get_grad_edge(a).function);
-            out->grad_fn = grad_fn;
-        }
-        return out;
-    }
 
     Device dev = a->device;
     auto a_cpu = (dev == Device::CPU) ? a : a->cpu();
@@ -2238,142 +1603,6 @@ inline std::shared_ptr<Tensor> reshape(const std::shared_ptr<Tensor>& a, const s
         out->grad_fn = grad_fn;
     }
 
-    return out;
-}
-
-// ========================================
-// From im2col.h
-// ========================================
-#include <vector>
-#include <stdexcept>
-
-inline void im2col_cpu(const float* data_im, int channels, int height, int width,
-                       int ksize_h, int ksize_w, int pad_h, int pad_w,
-                       int stride_h, int stride_w, int dilation_h, int dilation_w,
-                       float* data_col) {
-    int height_col = (height + 2 * pad_h - (dilation_h * (ksize_h - 1) + 1)) / stride_h + 1;
-    int width_col = (width + 2 * pad_w - (dilation_w * (ksize_w - 1) + 1)) / stride_w + 1;
-    int channels_col = channels * ksize_h * ksize_w;
-
-    for (int c = 0; c < channels_col; ++c) {
-        int w_offset = c % ksize_w;
-        int h_offset = (c / ksize_w) % ksize_h;
-        int c_im = c / ksize_h / ksize_w;
-        for (int h = 0; h < height_col; ++h) {
-            for (int w = 0; w < width_col; ++w) {
-                int im_row = h_offset * dilation_h + h * stride_h - pad_h;
-                int im_col = w_offset * dilation_w + w * stride_w - pad_w;
-                int col_index = (c * height_col + h) * width_col + w;
-                if (im_row >= 0 && im_col >= 0 && im_row < height && im_col < width) {
-                    data_col[col_index] = data_im[(c_im * height + im_row) * width + im_col];
-                } else {
-                    data_col[col_index] = 0.0f;
-                }
-            }
-        }
-    }
-}
-
-inline void col2im_cpu(const float* data_col, int channels, int height, int width,
-                       int ksize_h, int ksize_w, int pad_h, int pad_w,
-                       int stride_h, int stride_w, int dilation_h, int dilation_w,
-                       float* data_im) {
-    int height_col = (height + 2 * pad_h - (dilation_h * (ksize_h - 1) + 1)) / stride_h + 1;
-    int width_col = (width + 2 * pad_w - (dilation_w * (ksize_w - 1) + 1)) / stride_w + 1;
-    int channels_col = channels * ksize_h * ksize_w;
-
-    for (int i = 0; i < channels * height * width; i++) data_im[i] = 0.0f;
-
-    for (int c = 0; c < channels_col; ++c) {
-        int w_offset = c % ksize_w;
-        int h_offset = (c / ksize_w) % ksize_h;
-        int c_im = c / ksize_h / ksize_w;
-        for (int h = 0; h < height_col; ++h) {
-            for (int w = 0; w < width_col; ++w) {
-                int im_row = h_offset * dilation_h + h * stride_h - pad_h;
-                int im_col = w_offset * dilation_w + w * stride_w - pad_w;
-                int col_index = (c * height_col + h) * width_col + w;
-                if (im_row >= 0 && im_col >= 0 && im_row < height && im_col < width) {
-                    data_im[(c_im * height + im_row) * width + im_col] += data_col[col_index];
-                }
-            }
-        }
-    }
-}
-
-// Gradient of im2col: col2im of the column gradient. Needs only the input's shape.
-struct Im2ColBackward : public Node {
-    inline std::vector<std::shared_ptr<Tensor>> apply_graph(const std::vector<std::shared_ptr<Tensor>>& grads) override;
-    std::vector<int64_t> x_shape;
-    int kH, kW, padH, padW, strideH, strideW;
-
-    Im2ColBackward(std::vector<int64_t> x_shape, int kH, int kW, int padH, int padW, int strideH, int strideW)
-        : x_shape(std::move(x_shape)), kH(kH), kW(kW), padH(padH), padW(padW), strideH(strideH), strideW(strideW) {}
-
-    std::vector<std::shared_ptr<Tensor>> apply(const std::vector<std::shared_ptr<Tensor>>& grads) override {
-        if (grads.empty() || !grads[0]) return {nullptr};
-        auto grad_out = grads[0];  // [B, C * kH * kW, H_col, W_col], dense
-        int B = x_shape[0], C = x_shape[1], H = x_shape[2], W = x_shape[3];
-        int H_col = grad_out->shape[2], W_col = grad_out->shape[3];
-        Device dev = grad_out->device;
-#ifdef USE_CUDA
-        if (dev == Device::CUDA) {
-            auto grad_x = std::make_shared<Tensor>(x_shape, Device::CUDA, DType::Float32, false);
-            cuda::col2im(grad_out->data_ptr<float>(), grad_x->data_ptr<float>(), B, C, H, W, kH, kW, padH, padW, strideH,
-                         strideW, H_col, W_col);
-            return {grad_x};
-        }
-#endif
-        auto go = (dev == Device::CPU) ? grad_out : grad_out->cpu();
-        auto grad_x = std::make_shared<Tensor>(x_shape, Device::CPU, DType::Float32, false);
-        const float* go_data = go->data_ptr<float>();
-        float* gx_data = grad_x->data_ptr<float>();
-        int64_t x_batch_stride = (int64_t)C * H * W;
-        int64_t go_batch_stride = (int64_t)C * kH * kW * H_col * W_col;
-        for (int b = 0; b < B; ++b) {
-            col2im_cpu(go_data + b * go_batch_stride, C, H, W, kH, kW, padH, padW, strideH, strideW, 1, 1, gx_data + b * x_batch_stride);
-        }
-        return {(dev == Device::CPU) ? grad_x : grad_x->to(dev)};
-    }
-};
-
-// Unfolds every kH x kW patch of x [B, C, H, W] into a column: [B, C * kH * kW, H_out, W_out]
-inline std::shared_ptr<Tensor> im2col(const std::shared_ptr<Tensor>& x_in, int kH, int kW, int padH, int padW, int strideH, int strideW) {
-    DG_PROFILE_OP("im2col");
-    auto x = contiguous(float32_input(x_in));
-    if (x->ndim() != 4) throw std::runtime_error("im2col requires 4D tensor (B, C, H, W)");
-    int B = x->shape[0];
-    int C = x->shape[1];
-    int H = x->shape[2];
-    int W = x->shape[3];
-    int H_out = (H + 2 * padH - kH) / strideH + 1;
-    int W_out = (W + 2 * padW - kW) / strideW + 1;
-    std::vector<int64_t> out_shape{B, (int64_t)C * kH * kW, H_out, W_out};
-    Device dev = x->device;
-    auto out = std::make_shared<Tensor>(out_shape, dev, DType::Float32, false);
-#ifdef USE_CUDA
-    if (dev == Device::CUDA) {
-        cuda::im2col(x->data_ptr<float>(), out->data_ptr<float>(), B, C, H, W, kH, kW, padH, padW, strideH, strideW, H_out, W_out);
-    } else
-#endif
-    {
-        auto xh = (dev == Device::CPU) ? x : x->cpu();
-        auto oh = (dev == Device::CPU) ? out : std::make_shared<Tensor>(out_shape, Device::CPU, DType::Float32, false);
-        const float* x_data = xh->data_ptr<float>();
-        float* out_data = oh->data_ptr<float>();
-        int64_t x_batch_stride = (int64_t)C * H * W;
-        int64_t out_batch_stride = (int64_t)C * kH * kW * H_out * W_out;
-        for (int b = 0; b < B; ++b) {
-            im2col_cpu(x_data + b * x_batch_stride, C, H, W, kH, kW, padH, padW, strideH, strideW, 1, 1, out_data + b * out_batch_stride);
-        }
-        if (dev != Device::CPU) out = oh->to(dev);
-    }
-    out->requires_grad = needs_grad(x);
-    if (needs_grad(x)) {
-        auto grad_fn = std::make_shared<Im2ColBackward>(x->shape, kH, kW, padH, padW, strideH, strideW);
-        grad_fn->add_next_edge(get_grad_edge(x).function);
-        out->grad_fn = grad_fn;
-    }
     return out;
 }
 

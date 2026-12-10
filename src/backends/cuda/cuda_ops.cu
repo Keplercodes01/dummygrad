@@ -255,32 +255,6 @@ __global__ void k_softmax_backward(const float* out, const float* grad_out, floa
     }
 }
 
-__global__ void k_adamw_step(float* param, const float* grad, float* m, float* v,
-                             float lr, float beta1, float beta2, float eps, float weight_decay,
-                             float b1_corr, float b2_corr, int64_t size) {
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < size) {
-        float p = param[idx];
-        float g = grad[idx];
-
-        // Weight decay
-        p -= lr * weight_decay * p;
-
-        // Moments update
-        float m_t = beta1 * m[idx] + (1.0f - beta1) * g;
-        float v_t = beta2 * v[idx] + (1.0f - beta2) * g * g;
-        m[idx] = m_t;
-        v[idx] = v_t;
-
-        // Bias correction
-        float m_hat = m_t / b1_corr;
-        float v_hat = v_t / b2_corr;
-
-        // Parameter update
-        param[idx] = p - lr * m_hat / (sqrtf(v_hat) + eps);
-    }
-}
-
 // -------------------------------------------------------------
 // Host Dispatch Wrappers
 // -------------------------------------------------------------
@@ -690,19 +664,6 @@ void causal_mask_backward(const float* grad_out, float* grad_in, int batch, int 
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
     k_causal_mask_backward<<<blocks, threads>>>(grad_out, grad_in, total, rows, cols);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void adamw_step(float* param, const float* grad, float* m, float* v,
-                float lr, float beta1, float beta2, float eps, float weight_decay,
-                int step, int64_t size) {
-    float b1_corr = 1.0f - std::pow(beta1, (float)step);
-    float b2_corr = 1.0f - std::pow(beta2, (float)step);
-
-    int threads = 256;
-    int blocks = (size + threads - 1) / threads;
-    k_adamw_step<<<blocks, threads>>>(param, grad, m, v, lr, beta1, beta2, eps, weight_decay,
-                                      b1_corr, b2_corr, size);
     CUDA_CHECK(cudaGetLastError());
 }
 

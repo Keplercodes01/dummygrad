@@ -5,14 +5,11 @@
 #include <memory>
 #include <mutex>
 
-struct TPUBufferHandle;
-
 struct Storage {
     void* data = nullptr;
     Device device;
     DType dtype;
     size_t total_bytes;
-    std::shared_ptr<TPUBufferHandle> tpu_handle = nullptr;
 
     // Counts in-place writes made through ops (fill, add_inplace, copies) and optimizer steps, so
     // copies derived from this memory know when they are stale. Writes through a raw data_ptr do

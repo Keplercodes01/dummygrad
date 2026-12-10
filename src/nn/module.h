@@ -160,7 +160,6 @@ public:
     void to(Device device, DType dtype) { move_to(device, &dtype); }
     void cuda() { to(Device::CUDA); }
     void cpu() { to(Device::CPU); }
-    void mps() { to(Device::MPS); }
 
 private:
     void move_to(Device device, const DType* dtype) {

@@ -1,4 +1,4 @@
-// A complete training run: a character-level language model with train/validation data,
+// A complete training run: a character-level language model with train / validation data,
 // AdamW with warmup + cosine decay, gradient clipping, metric logging, periodic evaluation,
 // and resumable checkpoints. Use it as a template for your own experiments.
 //

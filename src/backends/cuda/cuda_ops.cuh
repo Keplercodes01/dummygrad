@@ -154,21 +154,6 @@ namespace cuda {
     // bit-identical to the broadcast-add backward it replaces.
     void bias_grad(const void* grad, float* db, int64_t rows, int64_t cols, DType dtype = DType::Float32);
 
-    // Elementwise losses summed over n elements and divided by divisor into one device float.
-    // kind: 0 squared error, 1 absolute error, 2 cross entropy on probabilities (-t log(p + 1e-8))
-    void pointwise_loss_forward(int kind, const float* pred, const float* target, float* loss, int64_t n, float divisor);
-    void pointwise_loss_backward(int kind, const float* pred, const float* target, const float* dloss, float* grad,
-                                 int64_t n, float divisor);
-
-    // Boolean mask: out = (m == 0) ? -1e9 : a; the gradient passes where m != 0
-
-    // im2col / col2im with dilation 1: col is [batch, C * kH * kW, H_out, W_out]. col2im writes
-    // (does not accumulate into) x, summing deterministically.
-    void im2col(const float* x, float* col, int64_t batch, int C, int H, int W, int kH, int kW, int pH, int pW, int sH,
-                int sW, int H_out, int W_out);
-    void col2im(const float* col, float* x, int64_t batch, int C, int H, int W, int kH, int kW, int pH, int pW, int sH,
-                int sW, int H_out, int W_out);
-
     // Sum of squares over several device buffers, in double precision (gradient clipping): one
     // launch for all of them, deterministic, one host sync
     double sum_of_squares(const std::vector<const float*>& buffers, const std::vector<int64_t>& sizes);
@@ -227,10 +212,6 @@ namespace cuda {
                        void* grad_in, int batch_size, int seq_len, int n_heads, int head_dim, int start_pos,
                        DType dtype = DType::Float32);
 
-    // Fused AdamW optimizer update
-    void adamw_step(float* param, const float* grad, float* m, float* v,
-                    float lr, float beta1, float beta2, float eps, float weight_decay,
-                    int step, int64_t size);
 }
 
 #endif

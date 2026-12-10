@@ -37,10 +37,10 @@ auto g = autograd::grad({sum(net.forward(point))}, {point}, {}, true, /*create_g
 | **Autograd** | gradients of any order, Jacobians, Hessians, hooks, checkpointing, custom ops, anomaly detection |
 | **Ops** | about 300: broadcasting, views, indexing, reductions, sorting, `einsum`, convolutions, pooling, losses |
 | **Layers** | transformers (RoPE, GQA, SwiGLU, RMSNorm), mixture of experts, convolutions, RNN/LSTM/GRU, normalization, dropout |
-| **Language models** | Llama, Mistral, Qwen2 and GPT-2 checkpoints, tokenizers, generation with a KV cache, beam search, LoRA |
+| **Language models** | Llama, Mistral, Qwen2, Qwen3 and GPT-2 checkpoints, tokenizers, generation with a KV cache, beam search, LoRA |
 | **Training** | 15 optimizers, 12 schedules, fp16/bf16 autocast, multi-GPU, resumable checkpoints, data loaders, EMA |
 | **Numerics** | `linalg`, `fft`, `distributions`, random numbers that repeat on every device |
-| **Devices** | NVIDIA GPUs (CUDA) and CPUs (x86, ARM); experimental Metal and TPU |
+| **Devices** | NVIDIA GPUs (CUDA) and CPUs (x86, ARM) |
 | **Reproducible** | gradients are summed in a fixed order, with no atomics: the same code and seed give the same bits |
 
 **Contents:** [Getting started](#getting-started) · [Research toolkit](#research-toolkit) · [Training](#a-complete-training-run) · [Language models](#language-models-load-generate-finetune) · [Mixed precision](#mixed-precision) · [Your own ops](#writing-your-own-ops) · [Performance](#performance) · [Testing](#testing) · [Limitations](#status--known-limitations) · [Changelog](CHANGELOG.md)
@@ -89,7 +89,6 @@ Earlier releases are in [CHANGELOG.md](CHANGELOG.md).
 - **Memory**: GPU memory is split and joined as needed, so batches of changing sizes reuse it; copies to the GPU go through page-locked memory and do not make the program wait.
 - **Fused, deterministic kernels**: RMSNorm, LayerNorm, cross entropy, embedding, RoPE, GQA head repetition and AdamW; reductions sum in a fixed order (no atomics), so identical runs give bitwise-identical gradients.
 - **Multi-GPU**: `MultiGPURunner` runs one replica per GPU in a single process and averages gradients GPU to GPU after each backward pass.
-- **Apple Silicon**: MPS tensors live in unified memory; a few elementwise ops, masks, loss gradients and AdamW run as Metal kernels, everything else on the CPU over the same memory. Not covered by tests.
 - **CPU**: threaded, vectorized kernels (AVX2, AVX-512 or NEON, whatever the machine has) around OpenBLAS, Accelerate or MKL, or a built-in matrix multiply without one. dummygrad's own kernels give the same results at any thread count.
 
 ---
@@ -117,7 +116,7 @@ The notebook builds dummygrad with CUDA, runs the test suite, the quickstart exa
 | Platform | Backends | Status |
 |---|---|---|
 | Linux (Ubuntu / Debian) | CPU, CUDA | CPU tested in CI on every change; CUDA tested on Colab (T4, CUDA 13) |
-| macOS (Apple Silicon) | CPU, Metal | CPU tested in CI on every change; Metal kernels not covered by tests |
+| macOS (Apple Silicon) | CPU (Accelerate) | tested in CI on every change |
 | Windows | CPU, CUDA via WSL2 | Use the Linux steps inside WSL2 |
 
 You need a C++17 compiler (GCC ≥ 9 or Clang ≥ 11), CMake ≥ 3.18 and git. CUDA and BLAS are optional.
@@ -346,7 +345,7 @@ The scaler follows PyTorch's `GradScaler`: it starts at 65536, halves on overflo
 [`examples/generate.cpp`](examples/generate.cpp) is a complete program: `./build/generate path/to/Llama-3.2-1B "The capital of France is"`. The folder holds a model as downloaded from Hugging Face: `config.json`, `tokenizer.json` and `model.safetensors` or its shards.
 
 ```cpp
-auto model = load_llama("Llama-3.2-1B");                   // Llama, Mistral, Qwen2; load_gpt2 for GPT-2
+auto model = load_llama("Llama-3.2-1B");                   // Llama, Mistral, Qwen2, Qwen3; load_gpt2 for GPT-2
 auto tok = Tokenizer::from_file("Llama-3.2-1B/tokenizer.json");
 model.to(Device::CUDA);
 
@@ -386,6 +385,7 @@ auto H = autograd::hessian(f, x);                          // also jacobian, hvp
 
 // Recompute a block in backward instead of storing its activations
 auto y = autograd::checkpoint([&](const TensorPtr& t) { return block.forward(t); }, x);
+config.checkpoint_blocks = true;                           // every block of a ModernTransformer
 
 // A new op from a value and a vector-Jacobian product; second derivatives come for free
 TensorPtr swishy(const TensorPtr& x) {
@@ -654,22 +654,6 @@ Gradients are averaged, as in PyTorch DDP (`runner.average_gradients = false` su
 
 ---
 
-## TPU (experimental)
-
-An experimental TPU backend loads the OpenXLA PJRT runtime (`libtpu.so`) at run time. Sigmoid, SiLU, LeakyReLU, MSE and L1 run as compiled XLA programs on the TPU (each distinct program compiles once and is cached); every other op runs on the host, which holds TPU tensors' authoritative copy. `MultiTPURunner` runs one replica per chip and averages gradients on the host after each step. It is a prototype: nothing in CI or the notebook runs it.
-
-```cpp
-MultiTPURunner<GPT> tpu_runner([](size_t rank) {
-    return GPT(vocab_size, max_seq_len, d_model, n_heads, n_layers);
-});
-tpu_runner.parallel_step([&](size_t rank, GPT& model) {
-    auto loss = fused_cross_entropy(model.forward(batch_inputs[rank]), batch_targets[rank]);
-    loss->backward();
-});  // gradients averaged across chips
-```
-
----
-
 ## SafeTensors
 
 Model weights, optimizer state and datasets are read and written in the `.safetensors` format of Hugging Face and PyTorch, in C++ alone. Files are memory-mapped, so `io::SafeTensorsFile` can read single tensors out of a checkpoint larger than memory. F32, F16, BF16 and I8 tensors keep their type; F64, integer and boolean ones become Float32.
@@ -820,11 +804,10 @@ dummygrad is pre-1.0. The CPU and CUDA paths are covered by the test suites, in 
 
 - **Mixed precision covers matrix products.** Under `AutocastGuard`, CUDA matmuls and attention (on its cuBLAS path, up to 2048 tokens) run on fp16/bf16 tensor cores. So do the activations between them in the built-in blocks: gated and activated feed-forward outputs, RoPE, queries, keys and values. Normalization, the residual stream, the attention softmax, and attention beyond 2048 tokens stay fp32, as do parameters, gradients of parameters, and optimizer state. bf16 needs an Ampere or newer GPU.
 - **Attention** runs as cuBLAS GEMMs for sequences up to 2048 tokens (any head dimension) and, without masks, as tiled kernels beyond that for head dimensions up to 128 (other sizes zero-padded to 16, 32, 64 or 128). Larger head dimensions, masks and cross-attention past 2048 tokens use the GEMM path a chunk of heads at a time, whose memory is quadratic in the sequence length. Attention dropout, and masks that need gradients, run as separate ops.
-- **Data types:** ops compute in fp32. There are no float64, integer, boolean or complex tensors: indices and masks are floats (exact up to 2^24), and complex numbers are pairs. `vmap`, sparse tensors, `torch.compile`-style fusion, and multi-process or sharded training are not implemented.
+- **Data types:** ops compute in fp32. There are no float64, integer, boolean or complex tensors: indices and masks are floats (exact up to 2^24), and complex numbers are pairs. Sparse tensors, `torch.compile`-style fusion, and multi-process or sharded training are not implemented; `vmap` runs the function once per slice.
 - **Multi-GPU** runs in one process and averages gradients GPU to GPU, one parameter at a time (no bucketing or overlap with backward yet). Its test needs two GPUs (Kaggle's T4 x2).
 - **On the CPU even for GPU tensors:** `linalg` factorizations, `unique`, `searchsorted`, `bincount`, `histc`, `nonzero` and masked selection copy their data to the host and back. So does `fft` when CMake does not find cuFFT.
-- **Generation** takes prompts of one length per batch and draws tokens on the host. There is no quantized (int8, 4-bit) inference.
-- **Metal and TPU** paths are not covered by the test suite (macOS CI runs the CPU backend; there is no TPU in CI).
+- **Generation** draws tokens on the host. `generate_batch` (prompts of different lengths) needs a model with RoPE positions (`ModernTransformer`). Quantized weights (int8, NF4) are dequantized for each matrix product, which saves memory, not time.
 
 Bug reports with a failing test case are the fastest way to get something fixed.
 

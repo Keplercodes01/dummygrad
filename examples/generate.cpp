@@ -1,4 +1,4 @@
-// Text from a pretrained model in the Hugging Face format (Llama, Mistral, Qwen2 or GPT-2), or from a small one
+// Text from a pretrained model in the Hugging Face format (Llama, Mistral, Qwen2, Qwen3 or GPT-2), or from a small one
 // trained here when no folder is given.
 //
 //   ./generate path/to/Llama-3.2-1B "The capital of France is" --temperature 0.7 --top-p 0.9 --tokens 50

@@ -66,12 +66,16 @@ public:
     int n_kv_heads;
     int d_k;
     bool causal;
+    // With Options::qk_norm: RMSNorm over each head's queries and keys before RoPE, as in Qwen3 (null otherwise)
+    std::shared_ptr<RMSNorm> q_norm, k_norm;
 
     struct Options {
         int n_kv_heads = 0;  // key and value heads (0: n_heads)
         bool causal = false;
         bool qkv_bias = true, out_bias = true;
         int head_dim = 0;    // width of one head (0: d_model / n_heads)
+        bool qk_norm = false;
+        float norm_eps = 1e-6f;  // of the query and key norms
     };
 
     // Width of one head, after checking the layout: the kv heads must divide the heads, or the attention
@@ -102,7 +106,12 @@ public:
           n_heads(n_heads),
           n_kv_heads(o.n_kv_heads > 0 ? o.n_kv_heads : n_heads),
           d_k(checked_head_dim(d_model, n_heads, o)),
-          causal(o.causal) {}
+          causal(o.causal) {
+        if (o.qk_norm) {
+            q_norm = std::make_shared<RMSNorm>(d_k, o.norm_eps);
+            k_norm = std::make_shared<RMSNorm>(d_k, o.norm_eps);
+        }
+    }
 
     static Options make_options(int n_kv_heads, bool causal) {
         Options o;
@@ -138,6 +147,10 @@ public:
         // Reshape Q, K, V to 4D tensors
         auto Q_4d = reshape(Q, {B, S, n_heads, d_k});
         auto K_4d = reshape(K, {B, S, n_kv_heads, d_k});
+        if (q_norm) {
+            Q_4d = q_norm->forward(Q_4d);
+            K_4d = k_norm->forward(K_4d);
+        }
 
         // Apply Rotary Position Embeddings (RoPE) if frequency tables provided
         if (cos_freqs && sin_freqs) {
@@ -185,5 +198,9 @@ public:
         v.module("W_k", W_k);
         v.module("W_v", W_v);
         v.module("W_o", W_o);
+        if (q_norm) {
+            v.module("q_norm", *q_norm);
+            v.module("k_norm", *k_norm);
+        }
     }
 };

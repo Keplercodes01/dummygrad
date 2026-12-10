@@ -24,10 +24,25 @@ inline TensorPtr mse_loss(const TensorPtr& x, const TensorPtr& y, Reduction r = 
     loss_detail::same_shape(x, y, "mse_loss");
     return loss_detail::reduce(square(sub(x, y)), r);
 }
-inline TensorPtr l1_loss(const TensorPtr& x, const TensorPtr& y, Reduction r) {
+inline TensorPtr l1_loss(const TensorPtr& x, const TensorPtr& y, Reduction r = Reduction::Mean) {
     loss_detail::same_shape(x, y, "l1_loss");
     return loss_detail::reduce(abs(sub(x, y)), r);
 }
+// Mean squared and mean absolute error as fp32 scalars, whatever the inputs' precision. Both arguments
+// get gradients.
+inline TensorPtr mse(const TensorPtr& pred, const TensorPtr& target) { return mse_loss(float32_input(pred), float32_input(target)); }
+inline TensorPtr mae(const TensorPtr& pred, const TensorPtr& target) { return l1_loss(float32_input(pred), float32_input(target)); }
+inline TensorPtr l1loss(const TensorPtr& pred, const TensorPtr& target) { return mae(pred, target); }
+// Cross entropy of predicted probabilities against target probabilities (one-hot or soft):
+// -sum(target * log(pred + 1e-8)) averaged over the rows of the last dimension (over elements for 1-D).
+// For logits use cross_entropy_loss or fused_cross_entropy, which are stabler.
+inline TensorPtr cross_entropy(const TensorPtr& pred_in, const TensorPtr& target_in) {
+    auto pred = float32_input(pred_in), target = float32_input(target_in);
+    loss_detail::same_shape(pred, target, "cross_entropy");
+    int64_t rows = pred->ndim() >= 2 && pred->shape.back() > 0 ? pred->size() / pred->shape.back() : pred->size();
+    return div_scalar(neg(sum(mul(target, log(add_scalar(pred, 1e-8f))))), (float)std::max<int64_t>(rows, 1));
+}
+
 inline TensorPtr huber_loss(const TensorPtr& x, const TensorPtr& y, float delta = 1.0f, Reduction r = Reduction::Mean) {
     loss_detail::same_shape(x, y, "huber_loss");
     auto d = sub(x, y);

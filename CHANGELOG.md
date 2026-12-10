@@ -4,6 +4,24 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 
 ## [Unreleased]
 
+### Added
+- **Qwen3 models**: `load_llama` reads `model_type: qwen3` and `save_llama` writes it. `MultiHeadAttention::Options::qk_norm` (and `ModernTransformerConfig::qk_norm`) adds an RMSNorm over each head's queries and keys before RoPE.
+- **Activation checkpointing per block**: `ModernTransformerConfig::checkpoint_blocks` keeps only each block's input and recomputes the rest during backward, for less activation memory at the cost of one more forward pass. Same loss and gradients as without.
+
+### Fixed
+- `mse`, `mae` / `l1loss` and `cross_entropy` (probabilities against probabilities) gave the target no gradient, returned shape `[1, 1]` instead of a scalar, and counted elements in an `int`. They are now built from `mse_loss`, `l1_loss` and differentiable ops, so both arguments get gradients, the result is a scalar, and higher-order gradients work.
+- `concat` indexed in `int` (wrong past 2^31 elements) and copied on the host one element at a time. It now calls `cat`.
+
+### Changed
+- `Adam` and `SGD` are `optim::AdamW` and `optim::SGD` (`AdamW` too). The arithmetic, argument order and checkpoint names are unchanged; the old classes were a second copy of the same optimizers. `SGD`'s default learning rate is now 1e-3, as in `optim::SGD`, instead of 0.01. SGD checkpoints written before this, without a step count, still load their momentum.
+- `CosineAnnealingLR` moved from the layers header to `nn/optim.h` with the other schedulers.
+- `examples/train_colab.cpp` moved from `src/`.
+
+### Removed
+- **The Metal (`Device::MPS`) and TPU (`Device::TPU`) backends.** Neither ran matrix products: Metal had a few elementwise kernels, masks and AdamW, and the TPU backend ran five elementwise ops through XLA. Everything else went through the host, and no test covered either. `Device` is now `CPU` or `CUDA`; on Apple Silicon the CPU backend with Accelerate does the work. About 2,300 lines, plus the Objective-C++ build step and the `dl` link on every macOS build.
+- The `im2col` op (replaced by `unfold`, which also handles 1-D and 3-D inputs and dilation), its CUDA kernels, and the CUDA kernels of the old losses and the old AdamW.
+- `nn/conv1d.h` and `nn/conv2d.h`: `conv1d` and `conv2d` are now in `ops/conv_ops.h`, calling `conv_nd` directly. The unused `src/example_mars.cpp`.
+
 ## [0.10.0] - 2026-12-10
 
 The toolkit release. Most of what PyTorch, its domain libraries and the usual research add-ons offer, written for this engine and in its style:

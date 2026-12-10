@@ -330,7 +330,7 @@ inline std::string tensor_string(const TensorPtr& t, int precision = 4) {
     };
     print(0, 0);
     os << ", shape=" << shape_string(t->shape);
-    if (t->device != Device::CPU) os << (t->device == Device::CUDA ? ", cuda" : t->device == Device::MPS ? ", mps" : ", tpu");
+    if (t->device != Device::CPU) os << ", cuda";
     if (t->dtype != DType::Float32) os << (t->dtype == DType::Float16 ? ", fp16" : t->dtype == DType::BFloat16 ? ", bf16" : ", int8");
     return os.str();
 }

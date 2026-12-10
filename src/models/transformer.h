@@ -8,6 +8,7 @@
 #include "embedding.h"
 #include "modern_layers.h"
 #include "serialization.h"
+#include "functional_api.h"
 
 // Transformer Feed-Forward Network (MLP Block)
 class FeedForward : public Module {
@@ -188,6 +189,11 @@ struct ModernTransformerConfig {
     RopeScaling rope_scaling;
     bool tie_embeddings = true;  // false: a separate output matrix, lm_head
     bool causal = true;
+    bool qk_norm = false;  // RMSNorm of each head's queries and keys before RoPE (Qwen3)
+    // Activation checkpointing: each block keeps only its input [batch, time, d_model] and recomputes its
+    // activations during backward, one block at a time: much less activation memory, for one more forward
+    // pass. Forward hooks of the blocks' modules run again during the recomputation.
+    bool checkpoint_blocks = false;
 };
 
 class ModernTransformerBlock : public Module {
@@ -216,6 +222,8 @@ public:
         o.qkv_bias = c.qkv_bias;
         o.out_bias = c.out_bias;
         o.head_dim = c.head_dim;
+        o.qk_norm = c.qk_norm;
+        o.norm_eps = c.norm_eps;
         return o;
     }
 
@@ -308,18 +316,12 @@ public:
         for (int i = 0; i < n_layers; i++) {
             blocks.push_back(std::make_shared<ModernTransformerBlock>(c));
 
-            // Scale residual projections at initialization to prevent variance explosion
+            // Residual projections start scaled by 1 / sqrt(2 n_layers), so the residual stream's variance does
+            // not grow with depth (GPT-2)
             float scale = 1.0f / std::sqrt(2.0f * n_layers);
-            auto attn_proj = blocks.back()->attn.W_o.W;
-            int size_a = attn_proj->size();
-            for (int j = 0; j < size_a; j++) {
-                attn_proj->data_ptr<float>()[j] *= scale;
-            }
-
-            auto ffn_proj = blocks.back()->ffn.w_down.W;
-            int size_f = ffn_proj->size();
-            for (int j = 0; j < size_f; j++) {
-                ffn_proj->data_ptr<float>()[j] *= scale;
+            for (auto* w : {&blocks.back()->attn.W_o.W, &blocks.back()->ffn.w_down.W}) {
+                float* d = (*w)->data_ptr<float>();
+                for (int64_t j = 0, n = (*w)->size(); j < n; ++j) d[j] *= scale;
             }
         }
     }
@@ -338,7 +340,15 @@ public:
         if (!input_ids) throw std::invalid_argument("ModernTransformer::forward: input_ids is null");
         // No learned positions: RoPE rotates queries and keys inside each block
         auto x = token_emb.forward(input_ids);
-        for (auto& block : blocks) x = block->forward(x, mask, cos_freqs, sin_freqs, start_pos);
+        for (auto& block : blocks) {
+            if (config.checkpoint_blocks && grad_enabled()) {
+                auto b = block;
+                auto m = mask, c = cos_freqs, s = sin_freqs;
+                x = autograd::checkpoint([b, m, c, s, start_pos](const std::shared_ptr<Tensor>& in) { return b->forward(in, m, c, s, start_pos); }, x);
+            } else {
+                x = block->forward(x, mask, cos_freqs, sin_freqs, start_pos);
+            }
+        }
         return rms_f.forward(x);
     }
 

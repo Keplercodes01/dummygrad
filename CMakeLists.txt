@@ -38,7 +38,6 @@ set(DUMMYGRAD_SOURCES
     src/linalg/dense.cpp
     src/backends/cpu/cpu_ops.cpp
     src/backends/cpu/cpu_gemm.cpp
-    src/backends/tpu/pjrt_client.cpp
 )
 
 # Detect and configure CUDA for GPU execution
@@ -86,7 +85,6 @@ target_include_directories(dummygrad_engine PUBLIC
     src/backends
     src/models
 )
-target_link_libraries(dummygrad_engine PRIVATE ${CMAKE_DL_LIBS})
 target_compile_definitions(dummygrad_engine PUBLIC DUMMYGRAD_VERSION="${PROJECT_VERSION}")
 
 # The autograd engine runs backward on a worker thread pool
@@ -126,17 +124,6 @@ if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     endif()
 endif()
 
-# Configure Apple Silicon Metal and MetalPerformanceShaders on macOS
-if(APPLE)
-    enable_language(OBJCXX)
-    target_sources(dummygrad_engine PRIVATE src/backends/metal/metal_backend.mm)
-    find_library(METAL_LIB Metal REQUIRED)
-    find_library(MPS_LIB MetalPerformanceShaders REQUIRED)
-    find_library(FOUNDATION_LIB Foundation REQUIRED)
-    target_link_libraries(dummygrad_engine PRIVATE ${METAL_LIB} ${MPS_LIB} ${FOUNDATION_LIB})
-    target_compile_definitions(dummygrad_engine PUBLIC USE_METAL=1)
-    message(STATUS "Apple Silicon Metal & MPS configured.")
-endif()
 
 # Optional: Add executables for testing
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
@@ -169,7 +156,7 @@ if(DUMMYGRAD_BUILD_EXAMPLES)
     target_link_libraries(train_lm PRIVATE dummygrad_engine)
     add_test(NAME example_train_lm COMMAND train_lm)
 
-    add_executable(train_colab src/train_colab.cpp)
+    add_executable(train_colab examples/train_colab.cpp)
     target_link_libraries(train_colab PRIVATE dummygrad_engine)
 endif()
 

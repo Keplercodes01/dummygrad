@@ -26,13 +26,7 @@
 #include "distributions.h"
 #include "ops/masking.h"
 
-// 4. Hardware Backends
-#include "backends/metal/metal_backend.h"
-#include "backends/tpu/pjrt_client.h"
-#include "backends/tpu/hlo_builder.h"
-#include "backends/tpu/tpu_runner.h"
-
-// 5. Neural Network Layers & Optimizers
+// 4. Neural Network Layers & Optimizers
 #include "nn/linear.h"
 #include "nn/lora.h"
 #include "nn/quantize.h"
@@ -41,8 +35,6 @@
 #include "nn/modern_layers.h"
 #include "nn/moe.h"
 #include "nn/attention.h"
-#include "nn/conv1d.h"
-#include "nn/conv2d.h"
 #include "nn/maxpool2d.h"
 #include "nn/layers.h"
 #include "nn/losses.h"
@@ -60,7 +52,7 @@
 #include "nn/merge.h"            // model soups, SLERP, task arithmetic, TIES, DARE
 #include "nn/interp.h"           // sparse autoencoders, logit lens, linear probes
 
-// 6. Reference Architectures, Generation & Pretrained Weights
+// 5. Reference Architectures, Generation & Pretrained Weights
 #include "models/transformer.h"
 #include "models/mars.h"
 #include "nn/generate.h"

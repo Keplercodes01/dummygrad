@@ -1,13 +1,9 @@
 #include "ops.h"
 #include <stdexcept>
 
-// After an in-place write: bump the storage's version (cached casts are now stale) and, for a TPU
-// tensor, drop its TPU buffer. TPU tensors keep their authoritative copy in host memory; the buffer
-// is a copy that host writes make stale.
+// After an in-place write: bump the storage's version (cached casts are now stale)
 static void written(Tensor& t) {
-    if (!t.storage) return;
-    t.storage->bump_version();
-    if (t.device == Device::TPU) t.storage->tpu_handle.reset();
+    if (t.storage) t.storage->bump_version();
 }
 
 // Forward declarations for the pure C++ CPU kernels
@@ -31,8 +27,6 @@ namespace ops {
     void fill(Tensor& tensor, float value) {
         switch (tensor.device) {
             case Device::CPU:
-            case Device::MPS:
-            case Device::TPU:
                 cpu::fill(tensor, value);
                 written(tensor);
                 break;
@@ -47,8 +41,6 @@ namespace ops {
         if (dst.device != src.device) throw std::runtime_error("ops::add_inplace: Device mismatch");
         switch (dst.device) {
             case Device::CPU:
-            case Device::MPS:
-            case Device::TPU:
                 cpu::add_inplace(dst, src);
                 written(dst);
                 break;
@@ -62,8 +54,6 @@ namespace ops {
     void copy_from_vector(Tensor& tensor, const std::vector<float>& values) {
         switch (tensor.device) {
             case Device::CPU:
-            case Device::MPS:
-            case Device::TPU:
                 cpu::copy_from_vector(tensor, values);
                 written(tensor);
                 break;
@@ -78,8 +68,6 @@ namespace ops {
         if (dst.device != src.device) throw std::runtime_error("ops::make_contiguous: Device mismatch");
         switch (dst.device) {
             case Device::CPU:
-            case Device::MPS:
-            case Device::TPU:
                 cpu::make_contiguous(dst, src);
                 written(dst);
                 break;

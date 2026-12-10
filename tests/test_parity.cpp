@@ -1262,6 +1262,110 @@ std::string interpretability() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// The older API, now thin layers over the newer ops
+// ---------------------------------------------------------------------------------------------
+
+std::string legacy_api() {
+    // mse and cross_entropy: scalars, and the target gets its gradient too (the older kernels gave it none)
+    auto p = leaf_of(tensor({0.2f, 0.7f, 0.1f, 0.5f}, {2, 2}));
+    auto t = leaf_of(tensor({0.0f, 1.0f, 1.0f, 0.0f}, {2, 2}));
+    auto l = mse(p, t);
+    CHECK(shape_is(l, {}));
+    CHECK(scalar(l, (0.04f + 0.09f + 0.81f + 0.25f) / 4.0f));
+    l->backward();
+    if (!t->grad) return "mse: no gradient for the target";
+    CHECK(near(t->grad, {-0.1f, 0.15f, 0.45f, -0.25f}));
+    CHECK(near(p->grad, {0.1f, -0.15f, -0.45f, 0.25f}));
+    t->grad = nullptr;
+    auto ce = cross_entropy(p, t);
+    CHECK(scalar(ce, -(std::log(0.7f) + std::log(0.1f)) / 2.0f, 1e-5f));
+    ce->backward();
+    if (!t->grad) return "cross_entropy: no gradient for the target";
+    CHECK(near(t->grad, {-std::log(0.2f) / 2, -std::log(0.7f) / 2, -std::log(0.1f) / 2, -std::log(0.5f) / 2}, 1e-5f));
+    CHECK(scalar(mae(tensor({1, 2}, {2}), tensor({0, 4}, {2})), 1.5f));
+    CHECK(near(mse(p->to(Device::CPU, DType::Float16), t), {mse(p, t)->item()}, 1e-3f));
+
+    // concat: rows (axis 0) and columns (axis 1) of the last two dimensions
+    auto x = input({2, 3, 4}), y = input({2, 1, 4}), z = input({2, 3, 2});
+    CHECK(near(concat(x, y, 0), cat({x, y}, 1)));
+    CHECK(near(concat(x, z, 1), cat({x, z}, 2)));
+    CHECK(gradcheck([](const TensorList& in) { return concat(in[0], in[1], 1); }, {input({2, 3}), input({2, 2})}));
+    CHECK(expect_throw([&] { concat(x, z, 0); }, "mismatched columns"));
+
+    // Adam is AdamW, SGD is optim::SGD; an SGD checkpoint without a step count keeps its momentum
+    static_assert(std::is_same<Adam, optim::AdamW>::value, "Adam is AdamW");
+    static_assert(std::is_same<SGD, optim::SGD>::value, "SGD is optim::SGD");
+    auto w = leaf_of(tensor({1.0f, 2.0f}, {2}));
+    SGD sgd(0.1f, 0.9f);
+    sgd.load_state_dict({{"w", w}}, std::unordered_map<std::string, TensorPtr>{{"w.momentum_buffer", tensor({1.0f, -1.0f}, {2})}});
+    w->grad = tensor({0.5f, 0.5f}, {2});
+    sgd.step(w);
+    CHECK(near(w, {1.0f - 0.1f * 1.4f, 2.0f + 0.1f * 0.4f}));
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activation checkpointing per block, and per-head query / key norms (Qwen3)
+// ---------------------------------------------------------------------------------------------
+
+std::string checkpointing_qk_norm() {
+    // checkpoint_blocks: the same loss and gradients, from recomputed activations
+    auto c = tiny_lm(3);
+    ModernTransformer plain(c);
+    c.checkpoint_blocks = true;
+    ModernTransformer saved(c);
+    std::unordered_map<std::string, TensorPtr> sd;
+    for (auto& [n, t] : plain.state_dict()) sd[n] = t;
+    saved.load_state_dict(sd);
+    auto ids = tensor({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2}, {2, 6}), targets = tensor({2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3}, {2, 6});
+    auto a = plain.loss(ids, targets), b = saved.loss(ids, targets);
+    CHECK(near(b, {a->item()}, 1e-6f));
+    a->backward();
+    b->backward();
+    auto pa = plain.named_parameters(), pb = saved.named_parameters();
+    if (pa.size() != pb.size()) return "parameter lists differ";
+    for (size_t i = 0; i < pa.size(); ++i) {
+        if (!pb[i].second->grad) return "checkpointed model: no gradient for " + pb[i].first;
+        std::string err = near(pb[i].second->grad, pa[i].second->grad->to_vector(), 1e-5f, 1e-4f);
+        if (!err.empty()) return "checkpointed gradient of " + pa[i].first + ": " + err;
+    }
+    {
+        NoGradGuard ng;  // without gradients nothing is checkpointed
+        CHECK(near(saved.forward(ids), plain.forward(ids)->to_vector()));
+    }
+
+    // qk_norm: norms of head_dim in each block, saved as Qwen3 in Hugging Face's head layout, loaded back
+    auto q = tiny_lm(2);
+    q.qk_norm = true;
+    ModernTransformer m(q);
+    auto& attn = m.blocks[0]->attn;
+    if (!attn.q_norm || attn.q_norm->gamma->shape != std::vector<int64_t>{4}) return "q_norm shape";
+    bool named = false;
+    for (auto& [n, t] : m.named_parameters()) named = named || n == "blocks.0.attn.k_norm.gamma";
+    if (!named) return "k_norm is not a named parameter";
+    for (auto& blk : m.blocks) {
+        for (int64_t k = 0; k < 4; ++k) {
+            blk->attn.q_norm->gamma->data_ptr<float>()[k] = 1.0f + 0.1f * (float)k;
+            blk->attn.k_norm->gamma->data_ptr<float>()[k] = 0.5f + 0.2f * (float)k;
+        }
+    }
+    TempDir dir("qwen3");
+    save_llama(m, dir.path);
+    auto file = io::load_safetensors(dir.path + "/model.safetensors", Device::CPU);
+    // Hugging Face pairs dimension j with j + head_dim / 2; here pairs are neighbours: [g0, g2, g1, g3]
+    CHECK(near(file.at("model.layers.0.self_attn.q_norm.weight"), {1.0f, 1.2f, 1.1f, 1.3f}));
+    auto back = load_llama(dir.path);
+    if (!back.config.qk_norm) return "the saved config does not say qwen3";
+    NoGradGuard ng;
+    auto ids2 = tensor({3, 1, 4, 1, 5, 9, 2, 6}, {1, 8});
+    CHECK(near(back.forward(ids2), m.forward(ids2)->to_vector(), 1e-5f, 1e-5f));
+    // The norms change the output (they are not skipped)
+    m.blocks[0]->attn.q_norm->gamma->fill_(3.0f);
+    if (near(back.forward(ids2), m.forward(ids2)->to_vector(), 1e-4f).empty()) return "q_norm has no effect";
+    return "";
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) g_filter = argv[1];
     manual_seed(0);
@@ -1299,5 +1403,7 @@ int main(int argc, char** argv) {
     run("objectives/distillation", distillation);
     run("ops/sequences_distances", sequences_distances);
     run("interp/tools", interpretability);
+    run("audit/legacy_api", legacy_api);
+    run("models/checkpoint_qk_norm", checkpointing_qk_norm);
     return report();
 }
