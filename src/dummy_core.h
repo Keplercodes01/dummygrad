@@ -80,4 +80,5 @@
 #include "tensorboard.h"
 #include "trainer.h"
 #include "metrics.h"
+#include "rl.h"                  // environments, buffers, GAE, PPO / DQN / SAC / GRPO, reward models
 #include "nn/grad_scaler.h"
