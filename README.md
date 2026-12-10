@@ -49,13 +49,16 @@ auto g = autograd::grad({sum(net.forward(point))}, {point}, {}, true, /*create_g
 
 ## What's New
 
-**v0.9.0: the research release.** Higher-order autograd (`autograd::grad` with `create_graph`), about 300 ops, convolutions of every kind, recurrent and transformer layers, 15 optimizers, `linalg`, `fft` and `distributions`, and a CPU backend 2.4 to 3.3 times faster. Upgrading from v0.8.0:
-- `mean`, `var` and `std_dev` reduce the dimension you name. On tensors with more than 2 dimensions, 0 and 1 used to mean the last two.
-- A second backward through a freed graph throws instead of silently losing gradients. Pass `retain_graph=true` the first time.
+**v0.10.0: the toolkit release.**
+- **Training:** a `Trainer` (accumulation, mixed precision, resumable checkpoints, TensorBoard), int8 / NF4 quantization and QLoRA, and 8 more optimizers (LAMB, Sophia, schedule-free AdamW, Shampoo, SOAP, ...) with SAM and an LR finder.
+- **Alignment and RL:** DPO / SimPO / GRPO / PPO objectives, and reinforcement learning in `rl.h` (environments, GAE, replay buffers, PPO / DQN / SAC, GRPO rollouts, reward models).
+- **Inference:** batched generation for prompts of different lengths, speculative decoding, stop sequences, penalties and constrained decoding.
+- **Research tools:** module hooks, `functional_call` and `vmap`, activation patching, sparse autoencoders, logit lens, model merging (TIES, DARE, SLERP), diffusion samplers, and 80 more PyTorch functions.
+- **Memory:** 20% less for fp16 training.
 
-Also new: `a + b` and `x->index({Slice(1, 3), 0})`, KV caches and text generation, Hugging Face checkpoints and tokenizers, LoRA, mixture of experts, background data loading, a GPU allocator that splits blocks, and masked attention, sorting, scatter and FFT on the GPU.
+Upgrading from v0.9.0: sampling, a few index ops and tokenizer loading now throw on invalid input they used to mishandle (see the [CHANGELOG](CHANGELOG.md)).
 
-**v0.8.0: the audit release.** Every finding of a full audit fixed, 12-21% faster in fp32 and 4-11% in fp16 on a T4, and multi-GPU training that works.
+**v0.9.0: the research release.** Higher-order autograd, about 300 ops, convolutions, recurrent and transformer layers, `linalg`, `fft` and `distributions`, Hugging Face checkpoints and tokenizers, and a CPU backend 2.4 to 3.3 times faster.
 
 Earlier releases are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -225,7 +228,7 @@ set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(dummygrad
     GIT_REPOSITORY https://github.com/Keplercodes01/dummygrad.git
-    GIT_TAG        v0.9.0)
+    GIT_TAG        v0.10.0)
 FetchContent_MakeAvailable(dummygrad)
 
 add_executable(my_app main.cpp)
