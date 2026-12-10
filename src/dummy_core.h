@@ -56,7 +56,9 @@
 #include "nn/optimizers.h"
 #include "nn/optim.h"
 #include "nn/optim_research.h"
-#include "nn/train_utils.h"      // freeze, decay groups, SAM, lr_find, SpectralNorm, grad norms
+#include "nn/train_utils.h"      // freeze, decay groups, SAM, lr_find, grad norms
+#include "nn/merge.h"            // model soups, SLERP, task arithmetic, TIES, DARE
+#include "nn/interp.h"           // sparse autoencoders, logit lens, linear probes
 
 // 6. Reference Architectures, Generation & Pretrained Weights
 #include "models/transformer.h"

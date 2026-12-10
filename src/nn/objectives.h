@@ -135,6 +135,26 @@ inline TensorPtr grpo_advantages(const TensorPtr& rewards, float eps = 1e-6f, bo
 }
 
 // ---------------------------------------------------------------------------------------------
+// Distillation
+// ---------------------------------------------------------------------------------------------
+
+// Knowledge distillation (Hinton et al., 2015): T^2 * KL(teacher_T || student_T) over the last dimension,
+// averaged over the rest, mixed with cross-entropy on hard labels when given:
+// alpha * distillation + (1 - alpha) * CE(student, labels). Reverse puts the KL the other way round,
+// KL(student || teacher), the mode-seeking form used for LLMs (MiniLLM, Gu et al., 2024).
+inline TensorPtr distillation_loss(const TensorPtr& student_logits, const TensorPtr& teacher_logits, float temperature = 2.0f,
+                                   const TensorPtr& labels = nullptr, float alpha = 0.5f, bool reverse = false) {
+    if (student_logits->shape != teacher_logits->shape) throw std::invalid_argument("distillation_loss: student and teacher logits differ in shape");
+    auto s = div_scalar(student_logits, temperature), t = div_scalar(teacher_logits->detach(), temperature);
+    auto kl = reverse ? kl_from_logits(s, t) : kl_from_logits(t, s);
+    auto soft = mul_scalar(mean(kl), temperature * temperature);
+    if (!labels) return soft;
+    auto flat = reshape(student_logits, {student_logits->size() / student_logits->shape.back(), student_logits->shape.back()});
+    auto hard = cross_entropy_loss(flat, reshape(labels, {labels->size()}));
+    return add(mul_scalar(soft, alpha), mul_scalar(hard, 1.0f - alpha));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Contrastive
 // ---------------------------------------------------------------------------------------------
 

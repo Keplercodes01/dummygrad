@@ -1098,6 +1098,103 @@ std::string train_utilities() {
     return "";
 }
 
+std::string merging() {
+    using merge::StateDict;  // hand-made state dicts: every expected value is worked out by hand
+    StateDict base{{"w", zeros({4})}}, m1{{"w", tensor({1, -2, 0.1f, 3})}}, m2{{"w", tensor({2, 1, -0.1f, -1})}};
+    CHECK(near(merge::average({m1, m2})["w"], {1.5f, -0.5f, 0, 1}));
+    CHECK(near(merge::average({m1, m2}, {3, 1})["w"], {1.25f, -1.25f, 0.05f, 2}));
+    CHECK(near(merge::task_arithmetic(base, {m1, m2}, 0.5f)["w"], {1.5f, -0.5f, 0, 1}));
+    CHECK(near(merge::ties(base, {m1, m2}, 1.0f)["w"], {1.5f, -2, -0.1f, 3}));
+    // density 0.5: m1 keeps (-2, 3); m2 keeps 2 and the first of its two tied 1s
+    CHECK(near(merge::ties(base, {m1, m2}, 0.5f)["w"], {2, -2, 0, 3}));
+    CHECK(near(merge::dare(base, {m1}, 0.0f)["w"], m1["w"]));
+    auto kept = merge::dare(base, {m1}, 0.5f, 1.0f, 7)["w"]->to_vector();
+    auto orig = m1["w"]->to_vector();
+    for (size_t i = 0; i < 4; ++i) {
+        if (kept[i] != 0.0f && std::fabs(kept[i] - 2 * orig[i]) > 1e-6f) return "dare rescaling";
+    }
+    StateDict a{{"w", tensor({1, 0})}}, b{{"w", tensor({0, 1})}};
+    CHECK(near(merge::slerp(a, b, 0.5f)["w"], {0.70710678f, 0.70710678f}, 1e-6f));
+    CHECK(near(merge::slerp(a, b, 0.0f)["w"], {1, 0}, 1e-6f));
+    CHECK(expect_throw([&] { merge::average({a, StateDict{{"w", zeros({3})}}}); }, "shape mismatch"));
+    // On real modules: merging a model with itself changes nothing
+    TwoLayer x, y;
+    auto sx = merge::snapshot(x);
+    merge::load(y, merge::slerp(sx, sx, 0.3f));
+    CHECK(near(y.fc1.W, x.fc1.W, 1e-6f));
+    return "";
+}
+
+std::string distillation() {
+    auto logits = input({3, 5});
+    CHECK(near(distillation_loss(logits, logits), {0}, 1e-6f));
+    auto labels = tensor({0, 3, 1});
+    CHECK(near(distillation_loss(logits, input({3, 5}), 2.0f, labels, 0.0f), cross_entropy_loss(logits, labels), 1e-6f));
+    auto teacher = input({3, 5});
+    CHECK(gradcheck([&](const TensorList& x) { return distillation_loss(x[0], teacher, 3.0f, labels, 0.7f); }, {input({3, 5})}));
+    CHECK(gradcheck([&](const TensorList& x) { return distillation_loss(x[0], teacher, 1.0f, nullptr, 1.0f, true); }, {input({2, 3, 5})}));
+    return "";
+}
+
+std::string sequences_distances() {
+    auto padded = pad_sequence({tensor({1, 2, 3}), tensor({4})});
+    CHECK(near(padded, {1, 2, 3, 4, 0, 0}));
+    CHECK(near(pad_sequence({tensor({1, 2, 3}), tensor({4})}, true, -1.0f, true), {1, 2, 3, -1, -1, 4}));
+    CHECK(shape_is(pad_sequence({input({2, 4}), input({5, 4})}, false), {5, 2, 4}));
+    CHECK(near(length_mask({3, 1}), {1, 1, 1, 1, 0, 0}));
+    CHECK(near(length_mask({3, 1}, 4, true), {0, 1, 1, 1, 0, 0, 0, 1}));
+    auto x = input({4, 3});
+    auto full_d = cdist(x, x)->to_vector();
+    std::vector<float> upper;
+    for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j) upper.push_back(full_d[(size_t)(i * 4 + j)]);
+    CHECK(near(pdist(x), upper, 1e-5f));
+    CHECK(gradcheck([](const TensorList& in) { return pdist(in[0], 1.5f); }, {input({4, 3})}));
+    return "";
+}
+
+std::string interpretability() {
+    manual_seed(9);
+    // Data on a few directions: a TopK SAE learns to reconstruct it
+    auto dirs = input({6, 16}, -1.0f, 1.0f);
+    auto codes = relu(input({256, 6}, -0.5f, 1.0f));
+    auto data = matmul(codes, dirs);
+    SparseAutoencoder sae(16, 32, 4);
+    optim::Adam opt(1e-2f);
+    float first = 0, last = 0;
+    for (int i = 0; i < 200; ++i) {
+        sae.zero_grad();
+        auto out = sae.forward(data);
+        out.loss->backward();
+        opt.step(sae.parameters());
+        sae.normalize_decoder();
+        if (i == 0) first = out.loss->item();
+        last = out.loss->item();
+        if (out.l0 > 4.0f + 1e-6f) return "TopK SAE: l0 " + std::to_string(out.l0);
+    }
+    if (!(last < first * 0.3f)) return "SAE did not learn: " + std::to_string(first) + " -> " + std::to_string(last);
+    if (!(sae.explained_variance(data) > 0.7f)) return "SAE explained variance";
+    CHECK(near(norm(sae.W_dec, 2.0f, 1, false), std::vector<float>(32, 1.0f), 1e-4f));
+    SparseAutoencoder relu_sae(16, 32, 0, 0.1f);
+    auto ro = relu_sae.forward(data);
+    if (!(ro.loss->item() > ro.mse->item())) return "ReLU SAE has no L1 term";
+    // Logit lens: reading the last block gives the model's own logits
+    ModernTransformer model(tiny_lm());
+    auto ids = tensor({1, 2, 3, 4}, {1, 4});
+    auto lens = logit_lens(model, ids);
+    if (lens.size() != 2) return "logit lens layers";
+    CHECK(near(lens.back(), model.forward(ids), 1e-5f));
+    if (model.blocks[0]->has_hooks()) return "logit lens left hooks";
+    // A linear probe separates linearly separable classes
+    auto feats = input({60, 4});
+    auto fv = feats->to_vector();
+    std::vector<float> lab;
+    for (int i = 0; i < 60; ++i) lab.push_back(fv[(size_t)(i * 4)] + fv[(size_t)(i * 4 + 2)] > 0 ? 1.0f : 0.0f);
+    auto probe = train_linear_probe(feats, tensor(lab), 2, 400, 5e-2f, 0.0f);
+    if (probe.train_accuracy < 0.95f) return "probe accuracy " + std::to_string(probe.train_accuracy);
+    return "";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1132,5 +1229,9 @@ int main(int argc, char** argv) {
     run("init/more", init_more);
     run("generate/decoding_controls", decoding_controls);
     run("train/utilities", train_utilities);
+    run("merge/methods", merging);
+    run("objectives/distillation", distillation);
+    run("ops/sequences_distances", sequences_distances);
+    run("interp/tools", interpretability);
     return report();
 }

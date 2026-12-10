@@ -1,6 +1,6 @@
 #pragma once
-// Ops built from other ops: NaN-aware reductions, closeness tests, statistics, reshaping helpers and
-// special functions, named as in PyTorch (torch.*, torch.special.*). Each is a short composition of
+// Ops built from other ops: NaN-aware reductions, closeness tests, statistics, reshaping helpers,
+// sequence padding, pairwise distances and special functions, named as in PyTorch (torch.*, torch.special.*). Each is a short composition of
 // differentiable ops, so each has a gradient wherever its parts do and runs on every device they do.
 // Ops whose result is a set of positions (tril_indices, unique_consecutive, combinations) are computed on
 // the host and carry no gradient. Included at the end of functional.h.
@@ -542,4 +542,50 @@ inline TensorPtr diagonal_scatter(const TensorPtr& x, const TensorPtr& src, int6
     int64_t top = offset < 0 ? -offset : 0, left = offset > 0 ? offset : 0;
     spread = pad(d, {left, cols - left - n, top, rows - top - n});
     return where(mask, spread, x);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sequences and distances
+// ---------------------------------------------------------------------------------------------
+
+// Stacks sequences [T_i, ...] of different lengths into [B, max T, ...] (or [max T, B, ...] without
+// batch_first), filling with value; left pads at the start, as decoder-only generation wants
+inline TensorPtr pad_sequence(const TensorList& seqs, bool batch_first = true, float value = 0.0f, bool left = false) {
+    if (seqs.empty()) throw std::invalid_argument("pad_sequence: no sequences");
+    int64_t longest = 0;
+    for (const auto& s : seqs) {
+        if (!s || s->ndim() < 1) throw std::invalid_argument("pad_sequence: sequences need at least one dimension");
+        if (s->ndim() != seqs[0]->ndim()) throw std::invalid_argument("pad_sequence: sequences differ in rank");
+        longest = std::max(longest, s->shape[0]);
+    }
+    TensorList padded;
+    for (const auto& s : seqs) {
+        std::vector<int64_t> amounts(2 * (size_t)s->ndim(), 0);
+        int64_t extra = longest - s->shape[0];
+        amounts[amounts.size() - 2] = left ? extra : 0;  // dim 0 is the last pair in PyTorch's order
+        amounts[amounts.size() - 1] = left ? 0 : extra;
+        padded.push_back(extra ? pad(s, amounts, PadMode::Constant, value) : s);
+    }
+    return stack(padded, batch_first ? 0 : 1);
+}
+// Lengths [B] -> mask [B, max_len] with 1 for real positions (at the start, or the end with left)
+inline TensorPtr length_mask(const std::vector<int64_t>& lengths, int64_t max_len = -1, bool left = false, Device device = Device::CPU) {
+    if (max_len < 0) max_len = lengths.empty() ? 0 : *std::max_element(lengths.begin(), lengths.end());
+    std::vector<float> m(lengths.size() * (size_t)max_len, 0.0f);
+    for (size_t b = 0; b < lengths.size(); ++b)
+        for (int64_t t = 0; t < max_len; ++t) {
+            bool real = left ? t >= max_len - lengths[b] : t < lengths[b];
+            m[b * (size_t)max_len + (size_t)t] = real ? 1.0f : 0.0f;
+        }
+    return op_detail::from_values(m, {(int64_t)lengths.size(), max_len}, device);
+}
+// Distances between every pair of rows i < j of x [N, D], in row-major order: [N (N - 1) / 2]. Only the
+// pairs are differentiated, so identical rows elsewhere do not put NaN into the gradient.
+inline TensorPtr pdist(const TensorPtr& x, float p = 2.0f) {
+    if (x->ndim() != 2) throw std::invalid_argument("pdist: x must be [N, D]");
+    int64_t n = x->shape[0];
+    if (n < 2) return op_detail::filled({0}, x->device, 0.0f);
+    auto idx = triu_indices(n, n, 1, x->device);
+    auto i = reshape(narrow(idx, 0, 0, 1), {n * (n - 1) / 2}), j = reshape(narrow(idx, 0, 1, 1), {n * (n - 1) / 2});
+    return norm(sub(index_select(x, 0, i), index_select(x, 0, j)), p, -1);
 }
