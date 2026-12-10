@@ -179,6 +179,10 @@ namespace cuda {
     // scores for a chunk of heads (at most 256 MB); 0 forces the tiled kernels, whose memory is linear in seq.
     void set_attention_gemm_max_seq(int seq_len);
     int attention_gemm_max_seq();
+    // Whether the GEMM path runs as flash kernels when it can (fp16 on tensor cores, head dims a multiple of 16 up to
+    // 128), forward and backward: the same results without score matrices. On by default; off is for comparing.
+    void set_attention_flash(bool enabled);
+    bool attention_flash();
     struct AttentionShape {
         int batch = 1, heads = 1;
         int queries = 0, keys = 0;  // sequence lengths

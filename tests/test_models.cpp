@@ -979,6 +979,66 @@ static std::string attention_layouts() {
     return "";
 }
 
+// The flash kernels (fp16 on tensor cores) against the GEMM path they replace: outputs and the three gradients at odd lengths, causal or not, with past keys, a mask, shared
+// key/value heads, heads read in place from [batch, time, heads, dim] memory, several head dims (above 64 the
+// key/value kernel runs two warps a block), and dQ alone (keys and values that need no gradient)
+static std::string flash_attention() {
+#ifndef USE_CUDA
+    return "";
+#else
+    if (!has_cuda()) return "";
+    struct Case { int64_t B, H, Hkv, Sq, Sk, D; bool causal, masked, strided, q_only = false; };
+    const Case cases[] = {
+        {2, 4, 2, 37, 37, 64, true, false, false},  {2, 4, 4, 37, 37, 64, false, false, true},
+        {1, 6, 2, 5, 40, 32, true, false, false},   {2, 2, 1, 70, 70, 128, true, true, false},
+        {1, 3, 3, 33, 33, 48, false, true, true},   {3, 2, 2, 16, 16, 16, true, false, true},
+        {1, 2, 1, 129, 129, 64, true, false, true}, {1, 4, 2, 45, 45, 96, true, true, false},
+        {2, 2, 2, 50, 50, 80, false, false, true},  {1, 3, 1, 21, 52, 112, true, false, false},
+        {2, 4, 2, 40, 40, 64, true, false, false, true},
+    };
+    for (const auto& c : cases) {
+        manual_seed(31);
+        auto make = [&](int64_t heads, int64_t len, bool grad) {
+            // [B, len, heads, D] memory seen as [B, heads, len, D] when strided
+            auto t = c.strided ? normal({c.B, len, heads, c.D}, 0.0f, 1.0f, Device::CUDA) : normal({c.B, heads, len, c.D}, 0.0f, 1.0f, Device::CUDA);
+            t = t->to(Device::CUDA, DType::Float16);
+            t->requires_grad = grad;
+            return t;
+        };
+        auto q0 = make(c.H, c.Sq, true), k0 = make(c.Hkv, c.Sk, !c.q_only), v0 = make(c.Hkv, c.Sk, !c.q_only);
+        auto w = normal({c.B, c.H, c.Sq, c.D}, 0.0f, 1.0f, Device::CUDA);
+        TensorPtr mask;
+        if (c.masked) {
+            auto u = uniform({c.B, 1, c.Sq, c.Sk}, 0.0f, 1.0f, Device::CUDA);
+            mask = add(mul_scalar(lt(u, 0.3f), -1e9f), mul_scalar(u, 0.5f));  // some keys blocked, the rest biased
+        }
+        std::vector<std::vector<float>> result[2];
+        for (int flash = 0; flash < 2; ++flash) {
+            cuda::set_attention_flash(flash == 1);
+            for (auto& t : {q0, k0, v0}) t->grad = nullptr;
+            AutocastGuard autocast(DType::Float16);
+            auto view = [&](const TensorPtr& t) { return c.strided ? transpose(t, 1, 2) : t; };
+            auto out = fused_attention(view(q0), view(k0), view(v0), mask, c.causal, 0.3f, c.Sk - c.Sq);
+            sum(mul(cast(out, DType::Float32), w))->backward();
+            result[flash] = {out->to_vector(), q0->grad->to_vector()};
+            if (c.q_only && (k0->grad || v0->grad)) return "keys or values that need no gradient got one";
+            if (!c.q_only) result[flash].insert(result[flash].end(), {k0->grad->to_vector(), v0->grad->to_vector()});
+        }
+        cuda::set_attention_flash(true);
+        const char* names[] = {"output", "dq", "dk", "dv"};
+        for (size_t i = 0; i < result[0].size(); ++i) {
+            auto e = near(result[1][i], result[0][i], 4e-3f, 1e-2f);
+            if (!e.empty()) {
+                return std::string(names[i]) + " (D " + std::to_string(c.D) + ", Sq " + std::to_string(c.Sq) + ", Sk " +
+                       std::to_string(c.Sk) + (c.causal ? ", causal" : "") + (c.masked ? ", masked" : "") +
+                       (c.strided ? ", strided" : "") + "): " + e;
+            }
+        }
+    }
+    return "";
+#endif
+}
+
 static std::string lora() {
     manual_seed(11);
     auto c = small_config();
@@ -1486,6 +1546,7 @@ int main(int argc, char** argv) {
     run("no_bias_linear", no_bias_linear);
     run("chunked_loss", chunked_loss);
     run("attention_layouts", attention_layouts);
+    run("flash_attention", flash_attention);
     run("lora", lora);
     run("experts", experts);
     run("prefetching", prefetching);
