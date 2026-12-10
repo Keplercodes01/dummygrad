@@ -15,7 +15,7 @@
 #include "functional.h"
 #include "module.h"
 
-#include <algorithm>
+#include <set>
 
 #include <cstdio>
 #include <functional>
@@ -59,11 +59,23 @@ inline std::string summary(Module& model, int max_depth = 2) {
     char line[512];
     std::snprintf(line, sizeof(line), "%-48s %-28s %16s\n", "module", "type", "parameters");
     os << line << std::string(94, '-') << "\n";
-    for (auto& [name, m] : model.named_modules()) {
-        int depth = name.empty() ? 0 : 1 + (int)std::count(name.begin(), name.end(), '.');
+    auto modules = model.named_modules();
+    std::set<std::string> names;
+    for (auto& [name, m] : modules) names.insert(name);
+    for (auto& [name, m] : modules) {
+        // Depth counts the ancestors that are modules, and the name shown is the path below the nearest one:
+        // children registered as "blocks.0" (with no "blocks" module) show as "blocks.0" at depth 1
+        int depth = name.empty() ? 0 : 1;
+        size_t parent_end = 0;
+        for (size_t dot = name.find('.'); dot != std::string::npos; dot = name.find('.', dot + 1)) {
+            if (names.count(name.substr(0, dot))) {
+                ++depth;
+                parent_end = dot + 1;
+            }
+        }
         if (max_depth >= 0 && depth > max_depth) continue;
         int64_t n = m->num_parameters();
-        std::string shown = name.empty() ? "(model)" : std::string((size_t)(2 * (depth - 1)), ' ') + name.substr(name.rfind('.') == std::string::npos ? 0 : name.rfind('.') + 1);
+        std::string shown = name.empty() ? "(model)" : std::string((size_t)(2 * (depth - 1)), ' ') + name.substr(parent_end);
         std::string type = inspect_detail::type_name(*m);
         if (type.size() > 28) type = type.substr(0, 25) + "...";
         std::snprintf(line, sizeof(line), "%-48s %-28s %16s\n", shown.substr(0, 48).c_str(), type.c_str(), inspect_detail::count_string(n).c_str());

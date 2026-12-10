@@ -593,7 +593,7 @@ std::string distributions_more() {
         CHECK(near(sum(draws, 1, false), std::vector<float>(50, 10.0f)));
         Binomial b(10, s(0.2f), true);
         Multinomial two(10, tensor({0.2f, 0.8f}), true);
-        CHECK(near(two.log_prob(tensor({3, 7})), b.log_prob(s(3.0f)), 1e-4f));
+        CHECK(near(two.log_prob(tensor({3, 7})), b.log_prob(s(3.0f))->to_vector(), 1e-4f));  // [] against [1]
     }
     // Transformed: Exp of a Normal is a LogNormal
     {
@@ -829,7 +829,10 @@ std::string trainer_loop() {
 std::string inspect_tools() {
     ModernTransformer model(tiny_lm());
     auto text = summary(model);
-    if (text.find("parameters:") == std::string::npos || text.find("blocks") == std::string::npos) return "summary text";
+    // Blocks are registered as "blocks.0" with no "blocks" module: shown whole, at depth 1, children below
+    if (text.find("parameters:") == std::string::npos || text.find("\nblocks.0 ") == std::string::npos || text.find("\n  attn ") == std::string::npos) {
+        return "summary text:\n" + text;
+    }
     std::string attn;
     for (auto& [name, mm] : model.named_modules()) {
         if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".attn") == 0) {
@@ -1152,7 +1155,8 @@ std::string distillation() {
     CHECK(near(distillation_loss(logits, input({3, 5}), 2.0f, labels, 0.0f), cross_entropy_loss(logits, labels), 1e-6f));
     auto teacher = input({3, 5});
     CHECK(gradcheck([&](const TensorList& x) { return distillation_loss(x[0], teacher, 3.0f, labels, 0.7f); }, {input({3, 5})}));
-    CHECK(gradcheck([&](const TensorList& x) { return distillation_loss(x[0], teacher, 1.0f, nullptr, 1.0f, true); }, {input({2, 3, 5})}));
+    auto teacher3 = input({2, 3, 5});
+    CHECK(gradcheck([&](const TensorList& x) { return distillation_loss(x[0], teacher3, 1.0f, nullptr, 1.0f, true); }, {input({2, 3, 5})}));
     return "";
 }
 
