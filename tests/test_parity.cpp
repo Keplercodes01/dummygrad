@@ -468,6 +468,26 @@ std::string optimizers_research() {
     CHECK(minimizes(optim::Adan(5e-2f, 0.98f, 0.92f, 0.99f, 1e-8f, 0.0f)));
     CHECK(minimizes(optim::AdEMAMix(5e-2f, 0.9f, 0.999f, 0.99f, 1.0f, 20), 300));
     CHECK(minimizes(optim::Shampoo(5e-2f, 0.5f, 0.0f, 5), 200));
+    CHECK(minimizes(optim::SOAP(5e-2f, 0.9f, 0.95f, 0.0f, 5), 200));
+    {
+        // SOAP's state survives a save / load: the restored optimizer takes the same next step
+        auto w = leaf_of(input({3, 4})), w2 = leaf_of(w->clone()->detach());
+        optim::SOAP a(1e-2f, 0.9f, 0.95f, 0.0f, 3), b(1e-2f, 0.9f, 0.95f, 0.0f, 3);
+        for (int i = 0; i < 4; ++i) {
+            w->grad = nullptr;
+            sum(square(w))->backward();
+            a.step({w});
+        }
+        ops::make_contiguous(*w2, *w);
+        auto saved = a.state_dict({{"w", w}});
+        b.load_state_dict({{"w", w2}}, std::unordered_map<std::string, TensorPtr>(saved.begin(), saved.end()));
+        w->grad = nullptr;
+        sum(square(w))->backward();
+        w2->grad = w->grad->clone();
+        a.step({w});
+        b.step({w2});
+        CHECK(near(w2, w, 1e-6f));
+    }
     // Sophia with h = 2 (the true Hessian of this quadratic)
     {
         optim::Sophia opt(5e-2f, 0.9f, 0.99f, 1.0f, 0.0f);

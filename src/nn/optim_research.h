@@ -288,6 +288,61 @@ protected:
     }
 };
 
+// SOAP (Vyas et al., 2024): Adam run in the eigenbasis of Shampoo's preconditioner. Matrices keep
+// exponential averages L of g g^T and R of g^T g, whose eigenvectors QL, QR are refreshed every `every`
+// steps; the gradient is rotated into that basis, Adam's update is formed there and rotated back. The second
+// moment is carried into each new basis by the squared overlap of old and new eigenvectors. Other shapes
+// get plain AdamW. Weight decay is decoupled.
+class SOAP : public Optimizer {
+    DG_OPTIMIZER("SOAP", "exp_avg", "exp_avg_sq", "left_stats", "right_stats", "left_basis", "right_basis")
+    float beta1, beta2, shampoo_beta, eps;
+    int64_t every;
+    explicit SOAP(float lr = 3e-3f, float beta1 = 0.95f, float beta2 = 0.95f, float weight_decay = 0.01f, int64_t every = 10,
+                  float shampoo_beta = -1.0f, float eps = 1e-8f)
+        : Optimizer(lr, weight_decay), beta1(beta1), beta2(beta2), shampoo_beta(shampoo_beta < 0.0f ? beta2 : shampoo_beta), eps(eps), every(every) {
+        if (every < 1) throw std::invalid_argument("SOAP: every must be at least 1");
+    }
+
+protected:
+    void update(const std::shared_ptr<Tensor>& p, const std::shared_ptr<Tensor>& g, State& s, float lr, float wd) override {
+        using namespace research_detail;
+        NoGradGuard no_grad;
+        if (wd != 0.0f) ops::add_inplace(*p, *mul_scalar(p, -lr * wd));
+        s.buffer(0, p);
+        assign(s.buffers[0], add(mul_scalar(s.buffers[0], beta1), mul_scalar(g, 1.0f - beta1)));
+        bool matrix = p->ndim() == 2;
+        if (matrix) {
+            int64_t rows = p->shape[0], cols = p->shape[1];
+            auto gt = transpose(g, 0, 1);
+            if (!s.buffers[2]) {
+                s.buffers[2] = op_detail::filled({rows, rows}, p->device, 0.0f);
+                s.buffers[3] = op_detail::filled({cols, cols}, p->device, 0.0f);
+            }
+            assign(s.buffers[2], add(mul_scalar(s.buffers[2], shampoo_beta), mul_scalar(matmul(g, gt), 1.0f - shampoo_beta)));
+            assign(s.buffers[3], add(mul_scalar(s.buffers[3], shampoo_beta), mul_scalar(matmul(gt, g), 1.0f - shampoo_beta)));
+            if (!s.buffers[4] || (s.step - 1) % every == 0) {
+                auto ql = linalg::eigh(s.buffers[2]).second, qr = linalg::eigh(s.buffers[3]).second;
+                if (s.buffers[4] && s.buffers[1]) {
+                    // v in the new basis: sum over old coordinates weighted by squared overlaps
+                    auto pl = square(matmul(transpose(ql, 0, 1), s.buffers[4]));
+                    auto pr = square(matmul(transpose(qr, 0, 1), s.buffers[5]));
+                    s.buffers[1] = matmul(matmul(pl, s.buffers[1]), transpose(pr, 0, 1));
+                }
+                s.buffers[4] = ql;
+                s.buffers[5] = qr;
+            }
+        }
+        auto rotate = [&](const std::shared_ptr<Tensor>& x) { return matrix ? matmul(matmul(transpose(s.buffers[4], 0, 1), x), s.buffers[5]) : x; };
+        auto unrotate = [&](const std::shared_ptr<Tensor>& x) { return matrix ? matmul(matmul(s.buffers[4], x), transpose(s.buffers[5], 0, 1)) : x; };
+        auto g_rot = rotate(g), m_rot = rotate(s.buffers[0]);
+        if (!s.buffers[1]) s.buffers[1] = op_detail::filled(g_rot->shape, p->device, 0.0f);
+        assign(s.buffers[1], add(mul_scalar(s.buffers[1], beta2), mul_scalar(square(g_rot), 1.0f - beta2)));
+        float c1 = 1.0f - std::pow(beta1, (float)s.step), c2 = 1.0f - std::pow(beta2, (float)s.step);
+        auto step_rot = div(mul_scalar(m_rot, 1.0f / c1), add_scalar(sqrt(mul_scalar(s.buffers[1], 1.0f / c2)), eps));
+        ops::add_inplace(*p, *mul_scalar(unrotate(step_rot), -lr));
+    }
+};
+
 #undef DG_OPTIMIZER
 
 // ---------------------------------------------------------------------------------------------
