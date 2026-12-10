@@ -690,7 +690,7 @@ void backward_gemm(const void* q, const void* k, const void* v, const void* dout
 }
 
 // ---------------------------------------------------------------------------------------------
-// Flash path: the GEMM path's forward without its score matrices (fp16 on tensor cores, sm 7.0+)
+// Flash path: the GEMM path without its score matrices (fp16 on tensor cores, sm 7.0+)
 // ---------------------------------------------------------------------------------------------
 //
 // A block owns kBr = 64 query rows of one head, a warp 16 of them. Key and value rows stream through shared memory
@@ -698,8 +698,9 @@ void backward_gemm(const void* q, const void* k, const void* v, const void* dout
 // keys: the first finds each row's maximum and sum (the log-sum-exp), the second forms P = exp(S - lse) exactly,
 // rounds it to fp16 as the GEMM path does, and accumulates P V in registers, so the output never needs rescaling.
 // The scores are recomputed in the second pass instead of stored: memory stays linear in the sequence length.
-// Masks, causality with past keys, shared key/value heads and strided layouts are those of the GEMM path, whose
-// backward pass follows (it recomputes the scores from q, k and lse).
+// Masks, causality with past keys, shared key/value heads and strided layouts are those of the GEMM path. The
+// backward kernels below recompute the scores from q, k and lse the same way. Either direction falls back to the
+// GEMM path on its own when its arrays are not 16-byte aligned; both save and read the same lse.
 
 namespace flash {
 
@@ -871,6 +872,274 @@ void launch(const void* q, const void* k, const void* v, void* out, float* lse, 
     CUDA_CHECK(cudaGetLastError());
 }
 
+// ---- Backward: two kernels, so that every gradient element is written by one block (deterministic, no atomics)
+//
+// k_backward_kv: a block owns 16 * kBwdWarps key rows of one key/value head and streams the queries of every query
+// head it serves through shared memory, kBc at a time. Per tile it recomputes S^T = K Q^T and P^T = exp(S^T - lse),
+// accumulates dV += P^T dO, then dP^T = V dO^T, dS^T = P^T * (dP^T - delta) * scale and dK += dS^T Q. Shared
+// key/value heads sum their query heads in fp32 here, with no per-head copies.
+// k_backward_q: a block owns kBr query rows, as in the forward, streams keys and values and accumulates dQ += dS K.
+// P and dS are rounded to fp16 for the products, as on the GEMM path; everything accumulates in fp32.
+
+// Warps per k_backward_kv block: fewer for wide heads, so that K, V and the query tiles fit 48 KB
+template <int D> constexpr int kBwdWarps = D > 64 ? 2 : 4;
+
+template <int D>
+struct BwdSmem {
+    static constexpr int kLd = Smem<D>::kLd, kSLd = Smem<D>::kSLd, kPLd = Smem<D>::kPLd;
+    static constexpr int kRows = 16 * kBwdWarps<D>;                // key rows per block
+    static constexpr size_t kv_bytes = (size_t)2 * kRows * kLd * 2;   // the block's K and V
+    static constexpr size_t tile_bytes = (size_t)2 * kBc * kLd * 2;   // a tile of Q and of dO
+    static constexpr size_t s_bytes = (size_t)kRows * kSLd * 4, p_bytes = (size_t)kRows * kPLd * 2;
+    static constexpr size_t bytes = kv_bytes + tile_bytes + s_bytes + p_bytes + (size_t)2 * kBc * 4;  // + lse, delta
+};
+
+using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+using RowA = wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>;
+
+// out[16, kBc] (fp32, rows kSLd apart) = A[16, D] B[kBc, D]^T; A as fragments, B as half rows in shared memory
+template <int D>
+__device__ __forceinline__ void mul_bt(float* out, const RowA (&a)[D / 16], const __half* b) {
+#pragma unroll
+    for (int t = 0; t < kBc / 16; ++t) {
+        Acc acc;
+        wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < D / 16; ++kk) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bf;
+            wmma::load_matrix_sync(bf, b + t * 16 * Smem<D>::kLd + kk * 16, Smem<D>::kLd);
+            wmma::mma_sync(acc, a[kk], bf, acc);
+        }
+        wmma::store_matrix_sync(out + t * 16, acc, Smem<D>::kSLd, wmma::mem_row_major);
+    }
+}
+
+// The same with A as half rows in shared memory
+template <int D>
+__device__ __forceinline__ void mul_bt(float* out, const __half* a, const __half* b) {
+    RowA af[D / 16];
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) wmma::load_matrix_sync(af[kk], a + kk * 16, Smem<D>::kLd);
+    mul_bt<D>(out, af, b);
+}
+
+// acc[16, D] += P[16, kBc] B[kBc, D]: P half rows kPLd apart, B half rows in shared memory
+template <int D>
+__device__ __forceinline__ void mul_acc(Acc (&acc)[D / 16], const __half* p, const __half* b) {
+#pragma unroll
+    for (int t = 0; t < kBc / 16; ++t) {
+        RowA pf;
+        wmma::load_matrix_sync(pf, p + t * 16, Smem<D>::kPLd);
+#pragma unroll
+        for (int dd = 0; dd < D / 16; ++dd) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bf;
+            wmma::load_matrix_sync(bf, b + t * 16 * Smem<D>::kLd + dd * 16, Smem<D>::kLd);
+            wmma::mma_sync(acc[dd], pf, bf, acc[dd]);
+        }
+    }
+}
+
+// A warp's [16, D] accumulators as fp16 rows through its 16 staging rows: the lane's row (lane / 2) to dst, or
+// nowhere when dst is null
+template <int D>
+__device__ __forceinline__ void store_acc(const Acc (&acc)[D / 16], float* stage, __half* dst, int lane) {
+    const int r = lane / 2, part = lane % 2;
+#pragma unroll
+    for (int dd = 0; dd < D / 16; ++dd) {
+        __syncwarp();
+        wmma::store_matrix_sync(stage, acc[dd], Smem<D>::kSLd, wmma::mem_row_major);
+        __syncwarp();
+        if (dst) {
+            __align__(16) __half vals[8];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) vals[c] = __float2half_rn(stage[r * Smem<D>::kSLd + part * 8 + c]);
+            *reinterpret_cast<uint4*>(dst + dd * 16 + part * 8) = *reinterpret_cast<const uint4*>(vals);
+        }
+    }
+}
+
+struct BwdArgs {
+    const __half *q, *k, *v, *dout;
+    const float *lse, *delta, *mask;
+    __half *dq, *dk, *dv;
+    Layout lq, lk, lv, ldo;  // dq, dk and dv are laid out as q, k and v
+    int H, Hkv, group, Sq, Sk, past;
+    float scale;
+    bool causal;
+    int64_t ms0, ms1, ms2, ms3;
+};
+
+// grid (batch * kv heads, key blocks); blockDim kBwdWarps * 32
+template <int D>
+__global__ void __launch_bounds__(kBwdWarps<D> * 32) k_backward_kv(BwdArgs a) {
+    using L = BwdSmem<D>;
+    extern __shared__ __align__(128) unsigned char smem[];
+    __half* Ks = reinterpret_cast<__half*>(smem);
+    __half* Vs = Ks + L::kRows * L::kLd;
+    __half* Qs = Vs + L::kRows * L::kLd;
+    __half* Os = Qs + kBc * L::kLd;  // dO
+    float* Ss = reinterpret_cast<float*>(smem + L::kv_bytes + L::tile_bytes);
+    __half* Ps = reinterpret_cast<__half*>(smem + L::kv_bytes + L::tile_bytes + L::s_bytes);
+    float* lse_s = reinterpret_cast<float*>(smem + L::kv_bytes + L::tile_bytes + L::s_bytes + L::p_bytes);
+    float* delta_s = lse_s + kBc;
+
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int b = blockIdx.x / a.Hkv, hk = blockIdx.x - b * a.Hkv;
+    const int j0 = blockIdx.y * L::kRows;
+    load_rows<D>(Ks, a.k + b * a.lk.batch + hk * a.lk.head, a.lk.row, j0, L::kRows, a.Sk);
+    load_rows<D>(Vs, a.v + b * a.lv.batch + hk * a.lv.head, a.lv.row, j0, L::kRows, a.Sk);
+
+    // A lane holds one of the warp's 16 keys and 16 of each tile's queries
+    const int r = lane / 2, part = lane % 2;
+    const int j = j0 + warp * 16 + r;
+    float* swarp = Ss + warp * 16 * L::kSLd;
+    __half* pwarp = Ps + warp * 16 * L::kPLd;
+    const float* srow = swarp + r * L::kSLd + part * 16;
+    __half* prow = pwarp + r * L::kPLd + part * 16;
+    const __half* kw = Ks + warp * 16 * L::kLd;
+    const __half* vw = Vs + warp * 16 * L::kLd;
+
+    Acc dkf[D / 16], dvf[D / 16];
+#pragma unroll
+    for (int dd = 0; dd < D / 16; ++dd) {
+        wmma::fill_fragment(dkf[dd], 0.0f);
+        wmma::fill_fragment(dvf[dd], 0.0f);
+    }
+    const int first = a.causal ? max(0, j0 - a.past) / kBc * kBc : 0;  // the first tile that sees one of the keys
+    for (int g = 0; g < a.group; ++g) {
+        const int h = hk * a.group + g;
+        const int64_t row0 = (int64_t)(b * a.H + h) * a.Sq;  // of lse and delta
+        const __half* qh = a.q + b * a.lq.batch + h * a.lq.head;
+        const __half* oh = a.dout + b * a.ldo.batch + h * a.ldo.head;
+        const float* mh = a.mask ? a.mask + b * a.ms0 + h * a.ms1 : nullptr;
+        for (int i0 = first; i0 < a.Sq; i0 += kBc) {
+            __syncthreads();
+            load_rows<D>(Qs, qh, a.lq.row, i0, kBc, a.Sq);
+            load_rows<D>(Os, oh, a.ldo.row, i0, kBc, a.Sq);
+            if (threadIdx.x < kBc) {
+                const int i = i0 + threadIdx.x;
+                lse_s[threadIdx.x] = i < a.Sq ? a.lse[row0 + i] : -INFINITY;
+                delta_s[threadIdx.x] = i < a.Sq ? a.delta[row0 + i] : 0.0f;
+            }
+            __syncthreads();
+            // P^T = exp(S^T - lse), with S^T = scale K Q^T + mask
+            mul_bt<D>(swarp, kw, Qs);
+            __syncwarp();
+            float p[16];
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const int i = i0 + part * 16 + c;
+                const float li = lse_s[part * 16 + c];
+                const bool visible = i < a.Sq && j < a.Sk && (!a.causal || j <= i + a.past) && li > -INFINITY;
+                float x = srow[c] * a.scale;
+                if (mh && visible) x += mh[(int64_t)i * a.ms2 + (int64_t)j * a.ms3];
+                p[c] = visible ? expf(x - li) : 0.0f;
+                prow[c] = __float2half_rn(p[c]);
+            }
+            __syncwarp();
+            mul_acc<D>(dvf, pwarp, Os);  // dV += P^T dO
+            // dS^T = P^T * (dP^T - delta) * scale, with dP^T = V dO^T
+            mul_bt<D>(swarp, vw, Os);
+            __syncwarp();
+#pragma unroll
+            for (int c = 0; c < 16; ++c) prow[c] = __float2half_rn(p[c] * (srow[c] - delta_s[part * 16 + c]) * a.scale);
+            __syncwarp();
+            mul_acc<D>(dkf, pwarp, Qs);  // dK += dS^T Q
+        }
+    }
+    const bool in = j < a.Sk;
+    const int64_t koff = b * a.lk.batch + hk * a.lk.head + (int64_t)j * a.lk.row;
+    const int64_t voff = b * a.lv.batch + hk * a.lv.head + (int64_t)j * a.lv.row;
+    store_acc<D>(dkf, swarp, in && a.dk ? a.dk + koff : nullptr, lane);
+    store_acc<D>(dvf, swarp, in && a.dv ? a.dv + voff : nullptr, lane);
+}
+
+// grid (batch * heads, query blocks); blockDim kWarps * 32
+template <int D>
+__global__ void __launch_bounds__(kWarps * 32) k_backward_q(BwdArgs a) {
+    using L = Smem<D>;
+    constexpr int KD = D / 16;
+    extern __shared__ __align__(128) unsigned char smem[];
+    __half* Ks = reinterpret_cast<__half*>(smem);
+    __half* Vs = Ks + kBc * L::kLd;
+    float* Ss = reinterpret_cast<float*>(smem + L::tiles);
+    __half* Ps = reinterpret_cast<__half*>(smem + L::tiles + L::s_bytes);
+
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int bh = blockIdx.x, b = bh / a.H, h = bh - b * a.H, hk = h / a.group;
+    const int i0 = (gridDim.y - 1 - blockIdx.y) * kBr;  // the longest causal rows first
+    const __half* kh = a.k + b * a.lk.batch + hk * a.lk.head;
+    const __half* vh = a.v + b * a.lv.batch + hk * a.lv.head;
+
+    // This warp's 16 rows of Q and of dO as fragments, staged through shared memory
+    RowA qf[KD], of[KD];
+    load_rows<D>(Ks, a.q + b * a.lq.batch + h * a.lq.head, a.lq.row, i0, kBr, a.Sq);
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < KD; ++kk) wmma::load_matrix_sync(qf[kk], Ks + warp * 16 * L::kLd + kk * 16, L::kLd);
+    __syncthreads();
+    load_rows<D>(Ks, a.dout + b * a.ldo.batch + h * a.ldo.head, a.ldo.row, i0, kBr, a.Sq);
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < KD; ++kk) wmma::load_matrix_sync(of[kk], Ks + warp * 16 * L::kLd + kk * 16, L::kLd);
+
+    // A lane holds one of the warp's rows and half of each tile's keys
+    const int r = lane / 2, part = lane % 2;
+    const int i = i0 + warp * 16 + r;
+    float* swarp = Ss + warp * 16 * L::kSLd;
+    __half* pwarp = Ps + warp * 16 * L::kPLd;
+    const float* srow = swarp + r * L::kSLd + part * 16;
+    __half* prow = pwarp + r * L::kPLd + part * 16;
+    const float li = i < a.Sq ? a.lse[(int64_t)bh * a.Sq + i] : -INFINITY;
+    const float di = i < a.Sq ? a.delta[(int64_t)bh * a.Sq + i] : 0.0f;
+    const float* mrow = a.mask && i < a.Sq ? a.mask + b * a.ms0 + h * a.ms1 + (int64_t)i * a.ms2 : nullptr;
+    const int key_end = a.causal ? min(a.Sk, i0 + kBr + a.past) : a.Sk;
+
+    Acc dqf[KD];
+#pragma unroll
+    for (int dd = 0; dd < KD; ++dd) wmma::fill_fragment(dqf[dd], 0.0f);
+    for (int j0 = 0; j0 < key_end; j0 += kBc) {
+        __syncthreads();
+        load_rows<D>(Ks, kh, a.lk.row, j0, kBc, a.Sk);
+        load_rows<D>(Vs, vh, a.lv.row, j0, kBc, a.Sk);
+        __syncthreads();
+        mul_bt<D>(swarp, qf, Ks);  // S = Q K^T
+        __syncwarp();
+        float p[16];
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            const int j = j0 + part * 16 + c;
+            const bool visible = i < a.Sq && j < a.Sk && (!a.causal || j <= i + a.past) && li > -INFINITY;
+            float x = srow[c] * a.scale;
+            if (mrow && visible) x += mrow[(int64_t)j * a.ms3];
+            p[c] = visible ? expf(x - li) : 0.0f;
+        }
+        __syncwarp();
+        mul_bt<D>(swarp, of, Vs);  // dP = dO V^T
+        __syncwarp();
+#pragma unroll
+        for (int c = 0; c < 16; ++c) prow[c] = __float2half_rn(p[c] * (srow[c] - di) * a.scale);
+        __syncwarp();
+        mul_acc<D>(dqf, pwarp, Ks);  // dQ += dS K
+    }
+    store_acc<D>(dqf, swarp, i < a.Sq ? a.dq + b * a.lq.batch + h * a.lq.head + (int64_t)i * a.lq.row : nullptr, lane);
+}
+
+template <int D>
+void launch_backward(const BwdArgs& a, int batch) {
+    static_assert(BwdSmem<D>::bytes <= 48 * 1024, "k_backward_kv needs more than the default shared memory");
+    if (a.dk || a.dv) {
+        dim3 grid((unsigned)(batch * a.Hkv), (unsigned)((a.Sk + BwdSmem<D>::kRows - 1) / BwdSmem<D>::kRows));
+        k_backward_kv<D><<<grid, kBwdWarps<D> * 32, BwdSmem<D>::bytes>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (a.dq) {
+        dim3 grid((unsigned)(batch * a.H), (unsigned)((a.Sq + kBr - 1) / kBr));
+        k_backward_q<D><<<grid, kWarps * 32, Smem<D>::bytes>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 bool tensor_cores() {
     static int major = -1;
     if (major < 0) {
@@ -881,35 +1150,88 @@ bool tensor_cores() {
     return major >= 7;
 }
 
+// Calls f with std::integral_constant<int, D> for the head dims the kernels are built for
+template <typename F>
+void with_head_dim(int D, F&& f) {
+    switch (D) {
+        case 16: f(std::integral_constant<int, 16>{}); break;
+        case 32: f(std::integral_constant<int, 32>{}); break;
+        case 48: f(std::integral_constant<int, 48>{}); break;
+        case 64: f(std::integral_constant<int, 64>{}); break;
+        case 80: f(std::integral_constant<int, 80>{}); break;
+        case 96: f(std::integral_constant<int, 96>{}); break;
+        case 112: f(std::integral_constant<int, 112>{}); break;
+        default: f(std::integral_constant<int, 128>{}); break;
+    }
+}
+
 }  // namespace flash
 
 std::atomic<bool> g_flash{true};
 
-// The flash forward when it can run: fp16 in and out, head dims a multiple of 16 up to 128, rows 16-byte aligned.
-// Returns false (having done nothing) otherwise.
+// Whether the flash kernels can run: fp16 in and out on tensor cores, head dims a multiple of 16 up to 128
+bool flash_shape(const AttentionShape& s, DType compute, DType io) {
+    const int D = s.head_dim;
+    return g_flash && compute == DType::Float16 && io == DType::Float16 && D >= 16 && D <= 128 && D % 16 == 0 &&
+           (int64_t)s.batch * s.heads <= INT32_MAX && flash::tensor_cores();
+}
+
+// An array the kernels read or write 16 bytes at a time: 16-byte aligned, rows and heads whole 16-byte pieces apart
+// (null counts as aligned: a gradient that is not wanted)
+bool flash_aligned(const void* p, Layout l) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0 && l.batch % 8 == 0 && l.head % 8 == 0 && l.row % 8 == 0;
+}
+
+// The flash forward when it can run; returns false (having done nothing) otherwise
 bool forward_flash(const void* q, const void* k, const void* v, void* out, float* lse, const AttentionShape& s,
                    DType compute, DType io) {
-    const int D = s.head_dim;
-    if (!g_flash || compute != DType::Float16 || io != DType::Float16 || D < 16 || D > 128 || D % 16 != 0) return false;
-    if ((int64_t)s.batch * s.heads > INT32_MAX || !flash::tensor_cores()) return false;
-    const int H = s.heads, Hkv = s.kv_heads > 0 ? s.kv_heads : H;
+    if (!flash_shape(s, compute, io)) return false;
+    const int H = s.heads, Hkv = s.kv_heads > 0 ? s.kv_heads : H, D = s.head_dim;
     const Layout lq = layout_of(s.q_strides, H, s.queries, D), lk = layout_of(s.k_strides, Hkv, s.keys, D),
                  lv = layout_of(s.v_strides, Hkv, s.keys, D), lo = layout_of(s.o_strides, H, s.queries, D);
-    auto aligned = [](const void* p, Layout l) {
-        return (reinterpret_cast<uintptr_t>(p) & 15u) == 0 && l.batch % 8 == 0 && l.head % 8 == 0 && l.row % 8 == 0;
-    };
-    if (!aligned(q, lq) || !aligned(k, lk) || !aligned(v, lv) || !aligned(out, lo)) return false;
-    const int group = H / Hkv;
-    switch (D) {
-        case 16: flash::launch<16>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        case 32: flash::launch<32>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        case 48: flash::launch<48>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        case 64: flash::launch<64>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        case 80: flash::launch<80>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        case 96: flash::launch<96>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        case 112: flash::launch<112>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
-        default: flash::launch<128>(q, k, v, out, lse, s, lq, lk, lv, lo, group); return true;
+    if (!flash_aligned(q, lq) || !flash_aligned(k, lk) || !flash_aligned(v, lv) || !flash_aligned(out, lo)) return false;
+    flash::with_head_dim(D, [&](auto d) { flash::launch<decltype(d)::value>(q, k, v, out, lse, s, lq, lk, lv, lo, H / Hkv); });
+    return true;
+}
+
+// The flash backward when it can run (whichever forward saved lse); returns false (having done nothing) otherwise
+bool backward_flash(const void* q, const void* k, const void* v, const void* dout, const float* lse, const float* delta,
+                    void* dq, void* dk, void* dv, const AttentionShape& s, DType compute, DType io) {
+    if (!flash_shape(s, compute, io)) return false;
+    const int H = s.heads, Hkv = s.kv_heads > 0 ? s.kv_heads : H, D = s.head_dim;
+    flash::BwdArgs a{};
+    a.lq = layout_of(s.q_strides, H, s.queries, D);
+    a.lk = layout_of(s.k_strides, Hkv, s.keys, D);
+    a.lv = layout_of(s.v_strides, Hkv, s.keys, D);
+    a.ldo = layout_of(s.do_strides, H, s.queries, D);
+    if (!flash_aligned(q, a.lq) || !flash_aligned(k, a.lk) || !flash_aligned(v, a.lv) || !flash_aligned(dout, a.ldo) ||
+        !flash_aligned(dq, a.lq) || !flash_aligned(dk, a.lk) || !flash_aligned(dv, a.lv)) {
+        return false;
     }
+    a.q = static_cast<const __half*>(q);
+    a.k = static_cast<const __half*>(k);
+    a.v = static_cast<const __half*>(v);
+    a.dout = static_cast<const __half*>(dout);
+    a.dq = static_cast<__half*>(dq);
+    a.dk = static_cast<__half*>(dk);
+    a.dv = static_cast<__half*>(dv);
+    a.lse = lse;
+    a.delta = delta;
+    a.mask = s.mask;
+    a.ms0 = s.mask_stride[0];
+    a.ms1 = s.mask_stride[1];
+    a.ms2 = s.mask_stride[2];
+    a.ms3 = s.mask_stride[3];
+    a.H = H;
+    a.Hkv = Hkv;
+    a.group = H / Hkv;
+    a.Sq = s.queries;
+    a.Sk = s.keys;
+    a.past = s.past;
+    a.scale = s.scale;
+    a.causal = s.causal;
+    flash::with_head_dim(D, [&](auto d) { flash::launch_backward<decltype(d)::value>(a, s.batch); });
+    return true;
 }
 
 }  // namespace
@@ -983,6 +1305,7 @@ void attention_backward(const void* q, const void* k, const void* v, const void*
                        static_cast<float*>(dv), bh, s.queries, s.head_dim, s.causal, s.scale);
         return;
     }
+    if (backward_flash(q, k, v, dout, lse, delta.f(), dq, dk, dv, s, compute, io)) return;
     switch (compute) {
         case DType::Float16: backward_gemm<__half>(q, k, v, dout, lse, delta.f(), dq, dk, dv, s, io); break;
         case DType::BFloat16: backward_gemm<__nv_bfloat16>(q, k, v, dout, lse, delta.f(), dq, dk, dv, s, io); break;

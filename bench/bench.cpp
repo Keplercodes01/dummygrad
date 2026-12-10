@@ -14,7 +14,7 @@
 //   ./dg_bench --full-logits    the loss from the full logits (forward + fused_cross_entropy), not model.loss
 //   ./dg_bench --bf16           matmuls and attention on bf16 tensor cores (Ampere or newer)
 //   ./dg_bench --worker-threads run backward on the engine's worker pool (the GPU default is the calling thread)
-//   ./dg_bench --no-flash       attention's forward on the GEMM path even where the flash kernel could run
+//   ./dg_bench --no-flash       attention on the GEMM path even where the flash kernels could run
 //   ./dg_bench --seconds 5      time each configuration for at least 5 seconds (default 2)
 //   ./dg_bench --json out.json  also write the results as JSON (bench/compare.py reads it)
 

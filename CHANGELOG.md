@@ -5,6 +5,7 @@ All notable changes to dummygrad are documented here. Versions follow [Semantic 
 ## [Unreleased]
 
 ### Added
+- **Flash attention on CUDA** (fp16, tensor cores, head dims a multiple of 16 up to 128): forward and backward kernels that never form the [queries, keys] score matrices, with the masks, causality, past keys, shared key/value heads and strided layouts of the GEMM path. Deterministic (no atomics). On by default under fp16 autocast; `cuda::set_attention_flash(false)` and `dg_bench --no-flash` turn it off.
 - **Query and key norms**: `MultiHeadAttention::Options::qk_norm` (and `ModernTransformerConfig::qk_norm`) adds an RMSNorm over each head's queries and keys before RoPE, a common fix for attention logits that grow during training.
 - **Activation checkpointing per block**: `ModernTransformerConfig::checkpoint_blocks` keeps only each block's input and recomputes the rest during backward, for less activation memory at the cost of one more forward pass. Same loss and gradients as without.
 
