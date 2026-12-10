@@ -49,6 +49,14 @@ auto g = autograd::grad({sum(net.forward(point))}, {point}, {}, true, /*create_g
 
 ## What's New
 
+**v0.11.0: flash attention and pretrained weights for any model.**
+- **Flash attention** on CUDA for fp16 training: forward and backward without the score matrices. The step is 8 to 12% faster on a T4.
+- **Pretrained weights into your own architecture:** `load_pretrained(model, dir, rules)` maps a Hugging Face checkpoint to any model by name rules; `save_pretrained` writes it back. Llama, Mistral and GPT-2 are now rule lists.
+- **Training:** activation checkpointing per block (`checkpoint_blocks`) and query / key norms (`qk_norm`).
+- **Leaner:** the Metal and TPU backends (which ran no matrix products) and duplicate legacy code removed, about 3,800 lines.
+
+Upgrading from v0.10.0: `Device::MPS`, `Device::TPU` and Qwen checkpoints are gone, and `SGD`'s default learning rate is now 1e-3 (see the [CHANGELOG](CHANGELOG.md)).
+
 **v0.10.0: the toolkit release.**
 - **Training:** a `Trainer` (accumulation, mixed precision, resumable checkpoints, TensorBoard), int8 / NF4 quantization and QLoRA, and 8 more optimizers (LAMB, Sophia, schedule-free AdamW, Shampoo, SOAP, ...) with SAM and an LR finder.
 - **Alignment and RL:** DPO / SimPO / GRPO / PPO objectives, and reinforcement learning in `rl.h` (environments, GAE, replay buffers, PPO / DQN / SAC, GRPO rollouts, reward models).
@@ -227,7 +235,7 @@ set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(dummygrad
     GIT_REPOSITORY https://github.com/Keplercodes01/dummygrad.git
-    GIT_TAG        v0.10.0)
+    GIT_TAG        v0.11.0)
 FetchContent_MakeAvailable(dummygrad)
 
 add_executable(my_app main.cpp)
